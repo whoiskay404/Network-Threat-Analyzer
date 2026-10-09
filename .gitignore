@@ -30,6 +30,9 @@ badnet.local.yaml
 # Logs and debug artefacts
 *.log
 
+# Local-only captures (kept out of the repo)
+whoiskaywire.pcap
+
 # Secrets / credentials - never commit
 .env
 .env.*

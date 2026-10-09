@@ -1,0 +1,485 @@
+# BADNET threat-detection signatures.
+#
+# Every pattern below produces a Finding with a hedged title, an explanation of
+# WHY it fired, and the matched evidence.  Pattern semantics:
+#
+#   id          stable name (used for dedup and for suppressing duplicates)
+#   title       shown in reports - keep it hedged ("Possible ...", "Interesting ...")
+#   regex       Python `re` pattern, matched case-sensitively unless (?i) is inline
+#   severity    info | low | medium | high        (attention, not risk)
+#   confidence  low | medium | high              (how sure the match is what it claims)
+#   category    ransomware | c2 | exfiltration | lateral_movement | exploit |
+#               credential | secret | scan | anomaly | endpoint | port | dns |
+#               tls | http | artifact | encoding | metadata | data
+#   description why this pattern is interesting - printed as part of the finding
+#   tags        free-form labels for filtering
+#
+# To add your own: copy this file to ~/.config/badnet/signatures/threat_patterns.yaml,
+# point `signature_dir` at it, or drop the file next to your capture.  BADNET
+# reads every *.yaml in signature_dir and merges the pattern lists.
+
+version: 1
+
+patterns:
+  # ---------------------------------------------------------------- ransomware
+  - id: ransomware_note_text
+    title: "Possible ransomware note text"
+    regex: '(?i)\b(?:your|all)\s+(?:files|documents|data)\s+(?:have\s+been|were|are)\s+(?:encrypted|locked|stolen)'
+    severity: high
+    confidence: high
+    category: ransomware
+    description: >-
+      A phrase used by almost every ransomware family in its drop note. It states
+      plainly what happened; it is not proof of intent, but it is rarely benign.
+    tags: [ransomware, note, high-value]
+
+  - id: ransomware_payment_demand
+    title: "Possible ransom payment demand"
+    regex: '(?i)\b(?:send|pay)\s+(?:us\s+)?(?:bitcoin|btc|xmr|monero|eth|ethereum|crypto(?:currency)?)\b'
+    severity: high
+    confidence: medium
+    category: ransomware
+    description: >-
+      Text asking for a cryptocurrency payment. Common in ransomware notes and
+      scam pages; confidence is medium because crypto is discussed legitimately.
+    tags: [ransomware, payment, crypto]
+
+  - id: ransomware_decrypt_instructions
+    title: "Possible decryption instructions"
+    regex: '(?i)\b(?:how\s+to\s+decrypt|decrypt(?:ion)?\s+(?:key|tool|instructions?|service)|recover\s+your\s+files)\b'
+    severity: high
+    confidence: medium
+    category: ransomware
+    description: >-
+      Instructions for recovering encrypted files. A strong ransomware indicator
+      when it appears next to encrypted-looking uploads or SMB writes.
+    tags: [ransomware, note]
+
+  - id: ransomware_note_filename
+    title: "Possible ransomware note filename"
+    regex: '(?i)\b(?:readme[_-]?(?:decrypt|restore)|how[_-]?to[_-]?(?:decrypt|restore)|decrypt[_-]?(?:instructions?|my[_-]?files)|restore[_-]?files|recover[_-]?files)(?:\.[a-z0-9]{2,8})?\b'
+    severity: high
+    confidence: high
+    category: ransomware
+    description: >-
+      A filename pattern used by common ransomware families for their drop note.
+    tags: [ransomware, filename, high-value]
+
+  - id: ransomware_extension
+    title: "Possible ransomware file extension"
+    regex: '(?i)\.(?:locked|encrypted|enc|crypt|crypto|locky|zepto|cerber|dharma|phobos|conti|lockbit|revil|sodinokibi|maze|ryuk|darkside|blackcat|alphv|wcry|wncry|wncryt|[a-z0-9]{5,7}btc)\b'
+    severity: medium
+    confidence: medium
+    category: ransomware
+    description: >-
+      A file extension associated with ransomware encryption. The named families
+      are matched explicitly; the generic rule is deliberately narrow to avoid
+      flagging ordinary file types.
+    tags: [ransomware, extension]
+
+  - id: ransomware_tor_payment_portal
+    title: "Possible ransomware payment portal"
+    regex: '(?i)\bonion\b.{0,40}(?:payment|decrypt|portal|recover)|\b(?:payment|decrypt|portal)\b.{0,40}\bonion\b'
+    severity: high
+    confidence: medium
+    category: ransomware
+    description: >-
+      An onion address mentioned next to payment/decryption language, which is the
+      shape of a ransomware negotiation or payment site.
+    tags: [ransomware, tor, payment]
+
+  # ---------------------------------------------------------------------- C2
+  - id: c2_beacon_path
+    title: "Possible C2 framework callback path"
+    regex: '(?i)/(?:gate\.php|panel\.php|submit\.php|activity|beacon|cdn-cgi/beacon|updates?/check|wp-content/(?:plugins|themes)/[^/]+/[^/]+\.php|admin/get\.php)(?:\b|/|\?)'
+    severity: medium
+    confidence: medium
+    category: c2
+    description: >-
+      A URI path commonly used by commodity C2 panels and droppers. Paths are
+      reused by benign software too, so this is a lead, not proof.
+    tags: [c2, http, heuristic]
+
+  - id: c2_default_user_agent
+    title: "Possible offensive-tool user agent"
+    regex: '(?i)\b(?:meterpreter|cobalt\s*strike|beacon[/\s]|sliver|empire|havoc|mimikatz|sqlmap|nmap\s+scripting|masscan|nikto|gobuster|dirbuster|ffuf)\b'
+    severity: high
+    confidence: high
+    category: c2
+    description: >-
+      A User-Agent or command string identifying a penetration-testing or C2
+      framework. Legitimate red teams use these too; treat it as a strong lead.
+    tags: [c2, user-agent, tooling]
+
+  - id: c2_known_bad_port
+    title: "Connection to a common C2/metasploit port"
+    regex: '\b(?:4444|4445|5555|6666|8081|8443|9001|9030|1337|31337)\b'
+    severity: low
+    confidence: low
+    category: c2
+    description: >-
+      A port frequently chosen by C2 and reverse-shell tooling. Many of these are
+      perfectly ordinary service ports, so confidence is low.
+    tags: [c2, port, heuristic]
+
+  # --------------------------------------------------------------- exfiltration
+  - id: exfil_archive_upload
+    title: "Possible staged archive upload"
+    regex: '(?i)(?:POST|PUT)\s+\S+\.(?:zip|rar|7z|tar|tar\.gz|tgz|gz)(?:\s|\?)'
+    severity: medium
+    confidence: medium
+    category: exfiltration
+    description: >-
+      An archive posted to a remote endpoint. Archiving data before upload is a
+      classic exfiltration step, but ordinary backups look identical.
+    tags: [exfiltration, archive, http]
+
+  - id: exfil_cloud_storage
+    title: "Possible cloud-storage exfiltration target"
+    regex: '(?i)\b(?:pastebin\.com|transfer\.sh|file\.io|anonfiles|gofile\.io|mega\.nz|drive\.google\.com/upload|api\.telegram\.org/bot|discord(?:app)?\.com/api/webhooks)\b'
+    severity: medium
+    confidence: medium
+    category: exfiltration
+    description: >-
+      A remote service commonly abused to stage or exfiltrate collected data.
+    tags: [exfiltration, cloud, service]
+
+  # ------------------------------------------------------------ lateral movement
+  - id: lateral_smb_admin_share
+    title: "Possible admin-share access (SMB)"
+    regex: '(?i)\\\\(?:ADMIN\$|C\$|IPC\$)\b|\b(?:psexec|wmic|smbexec|atexec|wmiexec)\b'
+    severity: medium
+    confidence: medium
+    category: lateral_movement
+    description: >-
+      A reference to an SMB administrative share or a remote-execution tool used
+      for lateral movement. Administrators use these legitimately, so context
+      decides.
+    tags: [lateral-movement, smb, windows]
+
+  - id: lateral_winrm_rdp
+    title: "Possible remote-management protocol use"
+    regex: '(?i)\b(?:winrm|wsman|rdp|remote desktop|openvas|smbclient|impacket)\b'
+    severity: low
+    confidence: low
+    category: lateral_movement
+    description: >-
+      A string naming a remote-management protocol or tool. Useful context when
+      correlated with logon failures or unusual sources.
+    tags: [lateral-movement, remote-access, heuristic]
+
+  # ------------------------------------------------------------------- exploit
+  - id: exploit_log4shell
+    title: "Possible Log4Shell/JNDI injection"
+    regex: '(?i)\$\{jndi:(?:ldap|rmi|dns|iiop|http)s?://'
+    severity: high
+    confidence: high
+    category: exploit
+    description: >-
+      A JNDI lookup string in captured traffic, the signature of Log4Shell-style
+      exploitation attempts.
+    tags: [exploit, jndi, high-value]
+
+  - id: exploit_shellshock
+    title: "Possible Shellshock exploitation"
+    regex: '\(\)\s*\{\s*:;\s*\}\s*;'
+    severity: high
+    confidence: high
+    category: exploit
+    description: >-
+      The Bash function-definition payload used by Shellshock (CVE-2014-6271) in
+      HTTP headers.
+    tags: [exploit, bash, high-value]
+
+  - id: exploit_path_traversal
+    title: "Possible path traversal"
+    regex: '(?i)(?:%2e%2e|\.\.)[/\\](?:%2e%2e|\.\.)[/\\]'
+    severity: medium
+    confidence: medium
+    category: exploit
+    description: >-
+      Repeated parent-directory escapes in a path, a common attempt to read files
+      outside the web root.
+    tags: [exploit, traversal, web]
+
+  - id: exploit_webshell_params
+    title: "Possible web-shell command parameter"
+    regex: '(?i)[?&](?:cmd|exec|command|shell|system|passthru|eval|input)='
+    severity: high
+    confidence: medium
+    category: exploit
+    description: >-
+      A query parameter that names a command-execution primitive. Some benign
+      apps use `cmd=`, so the finding is a lead until correlated.
+    tags: [exploit, webshell, web]
+
+  - id: exploit_sql_injection
+    title: "Possible SQL-injection attempt"
+    regex: '(?i)(?:\bunion\s+(?:all\s+)?select\b|\bor\b\s+[''"]?\d+[''"]?\s*=\s*[''"]?\d+|sleep\s*\(\s*\d+\s*\)|information_schema)'
+    severity: medium
+    confidence: medium
+    category: exploit
+    description: >-
+      A SQL fragment that forms a syntactically valid injection payload when
+      concatenated into a query. Ordinary SQL query text can match, so treat it
+      as a candidate.
+    tags: [exploit, sqli, web]
+
+  # --------------------------------------------------------------- credentials
+  - id: user_password_pair
+    title: "Possible plaintext credential pair"
+    regex: '(?i)\b(?:user(?:name)?|login|user)\b\s*[:=]\s*["'']?([^\s"''&,;]{1,64})[\s"'']*,?\s*(?:and\s+)?(?:pass(?:word|wd)?|secret)\s*[:=]\s*["'']?([^\s"''&,;]{1,64})'
+    severity: high
+    confidence: medium
+    category: credential
+    description: >-
+      A username immediately followed by a password on the same line. Common in
+      configuration dumps, logs and interactive logins.
+    tags: [credential, plaintext]
+
+  - id: email_password_pair
+    title: "Possible credential pair (email + password)"
+    regex: '(?i)\b[\w.+-]{1,64}@[\w.-]{2,64}\b[^\n]{0,20}?(?:pass(?:word|wd)?|pwd)\s*[:=]\s*["'']?([^\s"''&,;]{1,64})'
+    severity: high
+    confidence: medium
+    category: credential
+    description: An email address followed closely by a password assignment.
+    tags: [credential, plaintext]
+
+  - id: basic_auth_blob
+    title: "Possible HTTP Basic credential"
+    regex: '\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}\b'
+    severity: medium
+    confidence: medium
+    category: credential
+    description: >-
+      A base64 "user:password" blob in the Authorization header. The blob is
+      trivially reversible - BADNET decodes it for the investigator.
+    tags: [credential, http, base64]
+
+  - id: bearer_token
+    title: "Possible bearer / API token"
+    regex: '(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}'
+    severity: medium
+    confidence: medium
+    category: credential
+    description: "An `Authorization: Bearer` credential observed in cleartext."
+    tags: [credential, http, token]
+
+  - id: session_cookie_value
+    title: "Possible session identifier"
+    regex: '(?i)\b(?:PHPSESSID|JSESSIONID|sess(?:ion)?id|csrf(?:token)?|_token|auth_token|jwt)\s*=\s*[A-Za-z0-9_\-.]{8,}'
+    severity: low
+    confidence: medium
+    category: credential
+    description: >-
+      A session/CSRF token in a cookie or parameter. Session identifiers are
+      common and not inherently interesting; they are listed so they are easy
+      to pivot on when they appear next to a real account.
+    tags: [credential, cookie, session]
+
+  - id: private_key_block
+    title: "Private key material"
+    regex: '-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----'
+    severity: high
+    confidence: high
+    category: secret
+    description: >-
+      A PEM-encoded private key transferred in the clear. Strong evidence of
+      sensitive material in the capture; it says nothing about intent.
+    tags: [secret, key, pem, high-value]
+
+  # ------------------------------------------------------------------- secrets
+  - id: aws_access_key_id
+    title: "Possible AWS access key id"
+    regex: '\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b'
+    severity: high
+    confidence: high
+    category: secret
+    description: Matches the documented AWS access key id prefixes and length.
+    tags: [secret, cloud, aws]
+
+  - id: aws_secret_key
+    title: "Possible AWS secret access key"
+    regex: '(?i)\baws_?secret_?access_?key\s*[:=]\s*["'']?([A-Za-z0-9/+=]{40})'
+    severity: high
+    confidence: high
+    category: secret
+    description: A labelled 40-character AWS secret access key.
+    tags: [secret, cloud, aws]
+
+  - id: google_api_key
+    title: "Possible Google API key"
+    regex: '\bAIza[0-9A-Za-z_\-]{35}\b'
+    severity: medium
+    confidence: high
+    category: secret
+    description: Matches the documented Google API key prefix and length.
+    tags: [secret, cloud, gcp]
+
+  - id: slack_token
+    title: "Possible Slack token"
+    regex: '\bxox[abposr]-[A-Za-z0-9-]{10,}'
+    severity: high
+    confidence: high
+    category: secret
+    description: Matches documented Slack token prefixes.
+    tags: [secret, chat, slack]
+
+  - id: github_token
+    title: "Possible GitHub token"
+    regex: '\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}'
+    severity: high
+    confidence: high
+    category: secret
+    description: Matches documented GitHub personal access / app token prefixes.
+    tags: [secret, vcs, github]
+
+  - id: jwt_token
+    title: "Possible JWT"
+    regex: '\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}'
+    severity: medium
+    confidence: high
+    category: secret
+    description: >-
+      A three-part JWT-shaped token. BADNET decodes the header and payload for
+      the report and never validates the signature or trusts any claim inside.
+    tags: [secret, jwt, token]
+
+  - id: generic_api_key_assignment
+    title: "Possible secret assigned in the clear"
+    regex: '(?i)\b(?:api[_\-]?key|apikey|secret[_\-]?key|access[_\-]?token|auth[_\-]?token|client[_\-]?secret)\b\s*[:=]\s*["'']?([A-Za-z0-9_\-./+=]{12,120})'
+    severity: medium
+    confidence: low
+    category: secret
+    description: >-
+      A key/token/secret-looking name with a long literal value. Confidence is
+      low because placeholder values (xxxxx, changeme, ${ENV_VAR}) also match.
+    tags: [secret, heuristic]
+
+  - id: password_assignment
+    title: "Possible password in cleartext"
+    regex: '(?i)\b(?:pass(?:word|wd)?|pwd)\s*[:=]\s*["'']?([^\s"''&,;<>]{4,128})'
+    severity: medium
+    confidence: low
+    category: credential
+    description: >-
+      A password assignment in captured content. Low confidence: many matches
+      are form placeholders, validation rules or documentation text.
+    tags: [credential, heuristic]
+
+  # ----------------------------------------------------------------- endpoints
+  - id: hidden_git
+    title: "Interesting endpoint (version-control metadata)"
+    regex: '(?i)/(?:^|/)\.git/(?:HEAD|config|index|objects/)'
+    severity: medium
+    confidence: high
+    category: endpoint
+    description: >-
+      A request for .git metadata. Exposed repositories frequently leak full
+      source and history.
+    tags: [endpoint, git, recon]
+
+  - id: dotenv
+    title: "Interesting endpoint (environment file)"
+    regex: '(?i)/(?:^|/)\.env(?:\.[A-Za-z0-9_]+)?(?:\?|$|["''])'
+    severity: medium
+    confidence: high
+    category: endpoint
+    description: A request for .env, which commonly contains live credentials.
+    tags: [endpoint, credentials]
+
+  - id: backup_file
+    title: "Interesting endpoint (backup / dump file)"
+    regex: '(?i)\.(?:bak|old|orig|save|swp|sql|sqlite|db|dump|tar\.gz|tgz|7z|rar|zip)(?=\?|$|["'' ])'
+    severity: medium
+    confidence: medium
+    category: endpoint
+    description: A request for a backup, dump or archive file.
+    tags: [endpoint, data]
+
+  - id: admin_endpoint
+    title: "Interesting endpoint (admin / management path)"
+    regex: '(?i)/(?:admin|administrator|phpmyadmin|wp-admin|manager/html|actuator(?:/[\w.-]*)?|server-status|adminer)(?:\b|/|\?)'
+    severity: low
+    confidence: medium
+    category: endpoint
+    description: >-
+      An administrative path was requested. Requesting an admin URL is
+      completely normal in most captures; it is listed because it is commonly
+      worth reading closely.
+    tags: [endpoint, admin]
+
+  - id: shell_exec
+    title: "Interesting endpoint (command execution path)"
+    regex: '(?i)/(?:cgi-bin/(?:[^/\s"''?]*\.(?:cgi|pl|sh)|[^/\s"''?]*)|cmd|exec|eval|shell|passthru)(?:\b|/|\?)'
+    severity: medium
+    confidence: medium
+    category: endpoint
+    description: >-
+      A request path that looks like a command-execution interface. Reported as
+      an interesting endpoint, not as an attack.
+    tags: [endpoint, execution]
+
+  - id: internal_hostname
+    title: "Possible internal hostname reference"
+    regex: '(?i)\b(?:[a-z0-9][a-z0-9\-]{0,62}\.)+(?:internal|intranet|corp|lan|local|localhost|test|dev|staging)(?::\d{1,5})?\b'
+    severity: info
+    confidence: medium
+    category: metadata
+    description: >-
+      A name that looks like an internal/staging hostname. Useful for mapping
+      the estate's internal naming scheme.
+    tags: [metadata, internal, recon]
+
+  - id: localhost_reference
+    title: "Loopback reference"
+    regex: '(?i)\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d{1,5})?\b'
+    severity: info
+    confidence: high
+    category: metadata
+    description: >-
+      A loopback address or hostname in content. Expected in SSRF-style
+      activity and in local test traffic.
+    tags: [metadata, loopback]
+
+  # --------------------------------------------------------------------- misc
+  - id: tor_onion
+    title: "Tor hidden service address"
+    regex: '\b[a-z2-7]{16,56}\.onion\b'
+    severity: low
+    confidence: high
+    category: metadata
+    description: A .onion hostname (v2 or v3). Recorded for context only.
+    tags: [metadata, tor]
+
+  - id: crypto_wallet
+    title: "Possible cryptocurrency address"
+    regex: '\b(?:bc1[a-z0-9]{25,62}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|0x[a-fA-F0-9]{40})\b'
+    severity: low
+    confidence: low
+    category: metadata
+    description: >-
+      A base58/bech32/hex string shaped like a Bitcoin or Ethereum address.
+      Confidence is low because hashes and IDs share the shape.
+    tags: [metadata, crypto, heuristic]
+
+  - id: credit_card_luhn
+    title: "Possible payment card number"
+    regex: '\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|6(?:011|5[0-9]{2})[0-9]{12})\b'
+    severity: medium
+    confidence: low
+    category: secret
+    description: >-
+      A 13-16 digit number matching an issuer prefix. BADNET does not run a Luhn
+      check in this pattern; treat it as a lead, not a finding.
+    tags: [pii, payment, heuristic]
+
+  - id: commented_password_sql
+    title: "Possible commented-out credential"
+    regex: '(?i)--[^\n]{0,40}(?:pass|pwd|secret|token)\s*[:=]\s*(\S{4,64})'
+    severity: low
+    confidence: low
+    category: credential
+    description: A SQL/HTML comment containing something that looks like a secret.
+    tags: [credential, comment, heuristic]

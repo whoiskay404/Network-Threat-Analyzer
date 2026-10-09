@@ -1,11 +1,13 @@
-# BADNET — Network CTF Analyzer
+# BADNET — Network Threat Analyzer
 
-Passive network forensics for authorised CTF challenges and lab captures.
+Passive network threat-hunting and forensics for authorised incident response
+and lab captures.
 
 BADNET reads a `.pcap`/`.pcapng` file and tells you what is in it: who talked to
-whom, which streams are interesting, and where the flags and credentials are.
-It never touches the network — no packets are sent, nothing is executed from the
-capture, and every byte of capture content is treated as untrusted hostile input.
+whom, which streams are interesting, and where the threat indicators, secrets and
+credentials are. It never touches the network — no packets are sent, nothing is
+executed from the capture, and every byte of capture content is treated as
+untrusted hostile input.
 
 > **Authorisation only.** Analyse systems you own or have explicit written
 > permission to test.
@@ -26,6 +28,7 @@ reserved.
 | `analyze` | Builds a case directory: capture facts, connections, TCP streams, HTTP exchanges, recovered files and findings |
 | `auto` | Runs the pipeline, then prints an investigation summary, ranked findings and copy-pasteable follow-ups |
 | `stream` | Lists TCP streams, or dumps and previews one by `--id`; `--carve` recovers objects from it |
+| `trace` | Packet-level view of one capture or stream, with `--follow` to stream a TCP conversation as ASCII |
 | `search` | Regex or literal sweep across every reassembled TCP stream, recorded as a dataset |
 | `report` | Self-contained offline `report.html` (and `report.json`) rebuilt from an existing case |
 | `config` | Prints the effective configuration, or writes a documented YAML template |
@@ -34,8 +37,9 @@ reserved.
 | TCP reassembly | Full in-order reconstruction of both directions of every TCP stream, with correct client/server orientation even when the capture starts mid-stream |
 | HTTP analysis | Requests, responses, headers, cookies and auth; finds cleartext credentials, internal hostnames and indicators |
 | File recovery | Magic-based carving of both directions of every stream, ZIP-aware so an archive is recovered whole rather than shredded per member |
-| Container scanning | Recovered files are opened (ZIP and gzip, recursively) and their contents scanned, so a flag compressed inside an archive is reported |
-| Signatures | 3 YAML files, 52 regex patterns, all validated and compiled at load |
+| Container scanning | Recovered files are opened (ZIP and gzip, recursively) and their contents scanned, so a note or secret compressed inside an archive is reported |
+| Ransomware detection | A dedicated detector over HTTP bodies, recovered artifacts and SMB flow behaviour: ransom-note wording, payment demands, Tor payment portals, encryption extensions and SMB fan-out |
+| Signatures | 3 YAML files, 66 regex patterns (ransomware, C2, exfiltration, lateral movement, exploit, credential, secret, endpoint, metadata), all validated and compiled at load |
 | Case storage | Append-only NDJSON plus `metadata.json`. No SQLite anywhere |
 
 ### Not implemented yet
@@ -88,7 +92,7 @@ Run `badnet doctor` at any time to see what is present and what you lose without
 ```console
 $ badnet doctor
 +--------------------------------------+
-| BADNET  v1.0.0  Network CTF Analyzer |
+| BADNET  v2.0.0  Network Threat Analyzer |
 +--------- environment check ----------+
 
 component    status    version        notes
@@ -144,7 +148,7 @@ Verify the install:
 ```console
 $ badnet doctor
 $ badnet version
-BADNET 1.0.0
+BADNET 2.0.0
 ```
 
 The console script is `badnet`. Without installing you can run
@@ -181,37 +185,81 @@ Exit codes:
 | `3` | Missing required dependency |
 | `130` | Interrupted; partial results kept and the case marked incomplete |
 
-### `badnet doctor`
-
-Check the environment. No capture needed.
+Each command below lists **what** it does, **why** you would reach for it, its
+command-specific options, and examples. A useful order for a new capture:
 
 ```console
-$ badnet doctor
-$ badnet doctor --json
+$ badnet doctor                       # 1. Is the toolchain healthy (tshark)?
+$ badnet info capture.pcap            # 2. Read-only overview: what is in the file?
+$ badnet auto capture.pcap            # 3. Full analysis + ranked findings + next steps
+$ badnet trace capture.pcap --stream 0 --follow   # 4. Read-only zoom into a conversation
+$ badnet report output/capture-<hash> # 5. Share a self-contained HTML write-up
 ```
+
+Step 3 creates the case directory that step 5 re-renders; steps 2 and 4 (`info`,
+`trace`) are read-only and write nothing. A report can always be re-rendered
+later without re-running the analysis.
+
+### `badnet doctor`
+
+**What:** Checks the environment and reports every dependency, its version, and
+what degrades if it is missing. No capture needed.
+
+**Why:** The first command to run in a new environment. BADNET degrades
+gracefully — a missing `tshark` silently switches to the Scapy fallback reader,
+and `file(1)`/`strings(1)` fall back to built-in implementations. `doctor` makes
+those silent differences visible, so a run is never interpreted as more thorough
+than it actually was.
+
+```console
+$ badnet doctor            # human-readable table of components and notes
+$ badnet doctor --json     # {"badnet": ..., "requirements": ..., "reader": ..., "capable": ...}
+```
+
+No command-specific options; only the global set.
 
 ### `badnet info CAPTURE`
 
-Read-only. **Creates no case directory and writes nothing to disk.**
+**What:** File facts, capture timing, protocol hierarchy, top talkers and ports.
+
+**Why:** A read-only first look at an unknown capture. It answers "should I even
+analyse this?" and steers the next command: what protocols dominate, who talks to
+whom, whether it is tiny or truncated. It **creates no case directory and writes
+nothing to disk**, so it is safe to run on any capture, including one you are not
+yet sure you own.
+
+```console
+$ badnet info examples/sample.pcap
+$ badnet info examples/sample.pcap --json
+$ badnet info examples/sample.pcap --max-packets 1000   # sample a huge file
+```
+
+Command-specific options:
+
+| Option | Meaning |
+| --- | --- |
+| `capture` (positional) | Capture file to inspect |
+| `--max-packets N` | Only the first N packets (capinfos whole-file facts are suppressed so the numbers stay consistent) |
+
+`--json` returns `info`, `protocols`, `malformed_packets`, `reader`, `degraded`.
 
 ```console
 $ badnet info examples/sample.pcap
 +--------------------------------------+
-| BADNET  v1.0.0  Network CTF Analyzer |
+| BADNET  v2.0.0  Network Threat Analyzer |
 +------------ sample.pcap -------------+
 
 ----------------------------------- Capture -----------------------------------
 file          examples\sample.pcap
-size          25.5 KiB
+size          26.8 KiB
 format        classic pcap, little-endian
 link type     ether
 snaplen       65535
-packets       211
+packets       217
 first packet  2026-01-01 12:00:00.020000 UTC
-last packet   2026-01-01 12:00:09.129098 UTC
-duration      9.109 s
-avg rate      23.2 pkt/s
-bit rate      19.9 kbps
+last packet   2026-01-01 12:00:09.160000 UTC
+duration      9.14 s
+avg rate      23.7 pkt/s
 malformed     0 packet(s)
 reader        tshark
 computed by   tshark, capinfos
@@ -248,31 +296,37 @@ value  packets
 ...
 ```
 
-`--json` returns `info`, `protocols`, `malformed_packets`, `reader`, `degraded`.
-
 ### `badnet analyze CAPTURE`
 
-Runs the passive pipeline and writes a case directory. Every implemented phase
-runs by default; use `--phase` (repeatable) to narrow or skip work.
+**What:** Runs the full passive pipeline and writes a case directory:
+connections, TCP streams, HTTP exchanges, recovered files, hashes and findings.
+
+**Why:** The evidence-producing command. `analyze` is for when the result must be
+replayed, re-ranked, searched and cited later — every row lands as grep-able
+NDJSON in a stable, versioned case directory (see _The case directory_ below).
+Nothing on the network is touched and nothing from the capture is executed.
+
+Every implemented phase runs by default: `info`, `protocols`, `connections`,
+`streams`, `http`, `files`. Use `--phase` (repeatable) to narrow or skip work.
 
 ```console
 $ badnet analyze examples/sample.pcap
 ╭──────────────────────────────────────╮
-│ BADNET  v1.0.0  Network CTF Analyzer │
+│ BADNET  v2.0.0  Network Threat Analyzer │
 ╰────────── sample-516a10a3 ───────────╯
 
 ──────────────────────────────── What happened ─────────────────────────────────
 capture        examples/sample.pcap
-size           25.5 KiB
+size           26.8 KiB
 format         classic pcap, little-endian
-packets        211
-connections    78
+packets        217
+connections    79
 streams        7
-HTTP requests  8
+HTTP requests  10
 artifacts      2
-findings       20
+findings       34
 reader         tshark
-elapsed        4.45s
+elapsed        4.4s
 
 ───────────────────────────────── Case output ──────────────────────────────────
   output/sample-516a10a3
@@ -284,67 +338,102 @@ $ badnet analyze examples/sample.pcap --phase info    # fast overview, no carvin
 $ badnet analyze examples/sample.pcap --phase http --phase files
 ```
 
+Command-specific options:
+
+| Option | Meaning |
+| --- | --- |
+| `capture` (positional) | Capture file to analyse |
+| `--phase NAME` | Run only these phases (repeatable). Valid: `info`, `protocols`, `connections`, `streams`, `http`, `files`. A reserved (`dns`, `tls`) or unknown name fails with the valid list rather than silently doing nothing |
+
 `analyze` and `auto` share one phase default, so both always write the same case
 layout for the same capture.
 
 ### `badnet auto CAPTURE`
 
-Full investigation summary with ranked findings and suggested follow-ups.
-Writes the same case directory as `analyze`.
+**What:** Runs the same pipeline as `analyze`, then prints a full investigation
+summary with findings ranked for defensive triage and copy-pasteable follow-up
+commands.
+
+**Why:** The "what happened here?" command. Where `analyze` answers "what is in
+here?", `auto` answers "which of it matters first?" — it ranks findings by
+action-worthiness (ransomware → C2 → exfiltration → lateral movement → exploit →
+credentials → secrets → scans → context) and prints concrete next commands, so a
+first-time analyst gets both the findings and the playbook in one run.
+
+Writes the same case directory as `analyze`, so nothing is lost by using it.
 
 ```console
 $ badnet auto examples/sample.pcap
 ╭──────────────────────────────────────╮
-│ BADNET  v1.0.0  Network CTF Analyzer │
+│ BADNET  v2.0.0  Network Threat Analyzer │
 ╰────────── sample-516a10a3 ───────────╯
 
 ────────────────────────────── What happened ───────────────────────────────
-capture           25.5 KiB classic pcap, little-endian
-packets           211
-duration          9.11 s
+capture           26.8 KiB classic pcap, little-endian
+packets           217
+duration          9.14 s
 hosts seen        6
-connections       78
+connections       79
 TCP streams       7
-HTTP requests     8
+HTTP requests     10
 files recovered   2
 hashed artifacts  2
 reader            tshark
 
-────────────────────────────── CTF FINDINGS  (20) ──────────────────────────────
+───────────────────────────── Threat findings  (34) ────────────────────────────
      category    title              sev     evidence           source
-[!]  flag        Possible CTF flag  high    flag{unit_testing  stream 0 response
-                 (brace form)               _is_great}         200
-[!]  flag        Possible CTF flag  high    flag{inside_the_z  stream1_server_t…
-                 (brace form)               ip}
-[~]  flag        Possible CTF flag  medium  ctf-challenge      stream 0 request
-                 (prefixed form)                               GET /index.html
-[~]  credential  Authorization      medium  Basic              stream 0 request
-                 header observed            YW************M=   POST /login
-[~]  credential  Possible password  medium  pass=supersecret1  stream 0 request
-                 in cleartext               23                 POST /login
+[!]  ransomware  Possible           high    Your files have    stream 0 response
+                 ransomware note            been encrypted     200
+                 text
+[!]  ransomware  Possible           high    Your files have    stream1_server_t…
+                 ransomware note            been encrypted
+                 text
+[!]  ransomware  Possible           high    Decrypt            stream 0 response
+                 decryption                 instructions       200
+                 instructions
+[!]  ransomware  Possible ransom    high    Send bitcoin       stream 0 response
+                 payment demand                                200
+[!]  ransomware  Possible           high    portal             stream 0 response
+                 ransomware                 xyzxyzxyzxyz1234.  200
+                 payment portal             onion
+[!]  c2          Possible           high    Meterpreter        stream 0 request
+                 offensive-tool                                GET /gate.php
+                 user agent
 [!]  secret      Possible AWS       high    AKIAIOSFODNN7EXAM  stream 0 response
                  access key id              PLE                200
 ...
 ```
 
-> The second finding is the interesting one. `flag{inside_the_zip}` was never
-> sent in the clear — it arrived compressed inside a zip on stream 1. BADNET
-> carved the archive, opened it, and scanned its members, so the flag is
-> reported with its full provenance (`...zip!readme.txt`) rather than being
-> missed or left for you to find by hand.
+> Two of those findings are the interesting ones. The same ransom note was never
+> sent in the clear over the encrypted stream — it arrived compressed inside a zip
+> on stream 1. BADNET carved the archive, opened it, and scanned its members, so
+> the note is reported with its full provenance (`...zip!HOW_TO_DECRYPT.txt`)
+> rather than being missed or left for you to find by hand. And the ransomware
+> detector correlates the note wording with the payment demand and the Tor portal
+> so the story holds together instead of arriving as unrelated matches.
 
-`--ctf` (default) ranks findings flags → credentials → secrets → artifacts →
-endpoints → anomalies → unusual ports. Use `--no-ctf` for the neutral ordering.
+Findings are ranked with ransomware first, then C2, exfiltration, lateral
+movement, exploits, credentials and secrets, so the highest-signal rows are at
+the top of the table.
 
 > Every follow-up suggestion is a real, runnable command. Each is printed on a
 > single line so it can be copied and pasted whole — a wrapped path would fail
 > when actually executed. `auto` only suggests commands that exist and files
 > that were really produced by the run.
 
+Like `analyze`, it also writes the readable reports (`report.html`,
+`report.txt`, `report.json`) into the case, so one `auto` run produces the full
+triage record. No command-specific options beyond the global set.
+
 ### `badnet config [TEMPLATE_PATH]`
 
-With no argument, prints the effective configuration. With a path, writes a
-documented YAML template there.
+**What:** With no argument, prints the effective configuration (all layers
+merged). With a path, writes a fully documented YAML template there.
+
+**Why:** "Which limits are actually in effect?" — defaults, user config, project
+config, `--config` and CLI flags all merge (see _Configuration_ below). `config`
+shows the merged result and gives you a commented template to start editing
+instead of guessing key names. Secrets are never printed here.
 
 ```console
 $ badnet config                       # show what is in effect
@@ -356,20 +445,32 @@ $ badnet config --json                # machine-readable
 
 ### `badnet version`
 
+**What:** Prints the installed version.
+
+**Why:** Reports, `metadata.json` and `auto` output all carry the version; this
+is how you confirm which one is on `PATH` before trusting a case's provenance
+fields.
+
 ```console
 $ badnet version
-BADNET 1.0.0
+BADNET 2.0.0
 $ badnet version --json
 {
-  "badnet": "1.0.0"
+  "badnet": "2.0.0"
 }
 ```
 
 ### `badnet stream CAPTURE`
 
-Lists every TCP stream, or dumps one by `--id`. Dumping writes the reassembled
-bytes into the case `streams/` directory and, with `--carve`, recovers embedded
-files by magic bytes into `files/`.
+**What:** Lists every TCP stream, or dumps one by `--id`. A dump writes the
+reassembled bytes into the case `streams/` directory and, with `--carve`,
+recovers embedded files by magic bytes into `files/`.
+
+**Why:** Streams are the conversation units. After `analyze` names an interesting
+stream, `stream` reads the actual bytes — a ransom note in the clear, an
+exfiltrated file, a `POST` body — either as text or as a hex dump, and `--carve`
+pulls embedded objects out whole (ZIP-aware, so archives are recovered intact
+rather than shredded per member).
 
 ```console
 $ badnet stream capture.pcap                     # list streams
@@ -387,17 +488,66 @@ $ badnet stream capture.pcap --id 1 --direction s2c --hex
 Stream reassembly is memoised per case, so dumping a stream that `analyze` has
 already read costs no extra `tshark` invocation.
 
-### `badnet search TARGET`
+### `badnet trace CAPTURE`
 
-Sweeps every reassembled TCP stream for a pattern and records the hits.
-`TARGET` may be a capture or an existing case directory — pointing at a case
-reuses it instead of re-reading the capture.
+**What:** A packet-level view of a capture or a subset of it — frame number,
+time, endpoints, flags, length and the dissector's one-line info — in order.
+`--follow` renders one whole TCP stream as readable ASCII text. Like `info`, it
+is read-only and creates no case directory.
+
+**Why:** Where `stream` shows a finished conversation, `trace` shows the timing
+and mechanics: when each packet arrived, retransmissions/SYN-ACK/RST flags, and
+exactly which payload belongs to which frame. It is the command for confirming a
+timing hypothesis ("beacon every 60 s?", "connect-back on this port?") and for
+reading a single exchange line by line afterwards.
 
 ```console
-$ badnet search capture.pcap --regex 'flag\{|password|token'
+$ badnet trace capture.pcap                    # every packet
+$ badnet trace capture.pcap --host 10.10.10.50 --limit 20
+$ badnet trace capture.pcap --port 80 --proto tcp
+$ badnet trace capture.pcap --stream 0 --payload
+$ badnet trace capture.pcap --stream 0 --follow
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--stream N` | Only packets in this TCP stream |
+| `--host IP` | Only packets to/from this IPv4 or IPv6 address |
+| `--port P` | Only packets on this TCP/UDP port |
+| `--proto PROTO` | Only `tcp` or `udp` packets |
+| `--follow` | Follow one TCP stream as text (requires `--stream`) |
+| `--payload` | Show a bounded payload preview for each packet |
+
+Filters combine with logical AND. `--host` takes a literal address — IPs are the
+packet-level truth and there is no name resolution in a display filter
+(`--limit` bounds the rows instead). `--follow` reads both directions so the
+request/response exchange reads naturally left to right. `trace` requires
+`tshark`; there is no Scapy fallback for packet-level detail.
+
+### `badnet search TARGET`
+
+**What:** Sweeps every reassembled TCP stream for a regex or literal pattern and
+records the hits. `TARGET` may be a capture **or an existing case directory** —
+pointing at a case reuses it instead of re-reading the capture.
+
+**Why:** The "prove it" command. Once `analyze`/`auto` raise a lead, `search`
+finds every occurrence of the exact secret, key header, hostname or credential
+across all streams, pinned to stream, direction, byte offset and surrounding
+context — evidence you can grep and cite, not a passing glance.
+
+```console
+$ badnet search capture.pcap --regex 'password|token|AKIA[0-9A-Z]{16}'
 $ badnet search output/sample-516a10a3 --literal 'BEGIN PRIVATE KEY'
 $ badnet search capture.pcap --regex 'admin' -i --max-hits 20
 ```
+
+| Option | Meaning |
+| --- | --- |
+| `target` (positional) | Capture file or an existing case directory |
+| `--regex PATTERN`, `-e` | Pattern to search for (required) |
+| `--literal`, `-F` | Treat `--regex` as literal text (safest for hostile input) |
+| `--ignore-case`, `-i` | Case-insensitive match |
+| `--max-hits N` | Stop after N matches |
 
 Hits are written to `search.ndjson` with the stream, direction, byte offset and
 surrounding context.
@@ -409,16 +559,27 @@ surrounding context.
 
 ### `badnet report TARGET`
 
-Writes a self-contained `report.html` (plus `report.json`) into the case. Like
-`search`, it rebuilds from an existing case when given a directory.
+**What:** Writes a self-contained `report.html` (plus `report.txt` and
+`report.json`) into the case. Like `search`, it rebuilds from an existing case
+when given a directory.
+
+**Why:** The shareable write-up. `analyze` and `auto` already write reports; this
+command re-renders them from an existing case directory without re-analysing —
+useful for tuning `--top`, or for producing a fresh report after the case's
+datasets were extended by `search`. The HTML is fully self-contained (no
+external scripts, styles, fonts or images), so a case analysed on one machine
+can be copied to an air-gapped one and read there with nothing loaded from the
+network.
 
 ```console
 $ badnet report output/sample-516a10a3
 $ badnet report capture.pcap --top 50
 ```
 
-The HTML is a single file: no scripts, styles, fonts or images are loaded from
-the network, so it opens and reads correctly on an air-gapped machine.
+| Option | Meaning |
+| --- | --- |
+| `target` (positional) | Capture file or an existing case directory |
+| `--top N` | Maximum rows shown per section |
 
 ---
 
@@ -432,6 +593,7 @@ output/sample-516a10a3/
 ├── summary.txt             the text summary shown above
 ├── connections.ndjson      one row per connection (5-tuple)
 ├── findings.ndjson         one row per finding, from HTTP *and* recovered files
+├── search.ndjson           one row per pattern hit (written by `search`)
 ├── streams/
 │   └── streams.ndjson      one row per TCP stream
 ├── http/
@@ -453,12 +615,13 @@ output/sample-516a10a3/
 ```
 
 The directory skeleton is created up front so the case layout is stable and
-predictable even while a dataset is still empty. BADNET reserves 11 dataset
+predictable even while a dataset is still empty. BADNET reserves 12 dataset
 names — `packets`, `connections`, `dns`, `http`, `tls`, `streams`, `files`,
-`strings`, `hashes`, `findings` and `nmap` — of which a full run writes
-`connections`, `streams`, `http`, `files`, `hashes` and `findings`. `dns`, `tls`
-and `nmap` stay empty; `packets` and `strings` are populated only by phases that
-are not part of the default run.
+`hashes`, `findings`, `search`, `extracted` (on disk as `files/strings.ndjson`)
+and `nmap` — of which a full run writes `connections`, `streams`, `http`,
+`files`, `hashes` and `findings`, and `search` fills `search.ndjson`. `dns`, `tls`
+and `nmap` stay empty; `packets` and `extracted` are populated only by phases
+that are not part of the default run.
 
 Recovery is bounded on purpose. Carving stops after `MAX_CARVE_STREAMS` (2000)
 streams, objects longer than `limits.max_artifact_size` are stored truncated with
@@ -516,14 +679,14 @@ is a real dissector name and not a protocol BADNET invented.
 
 ```json
 {
-  "schema": "badnet/metadata/1.0",
+  "schema": "badnet/metadata/2.0",
   "analysis_started": "2026-10-02T11:50:32Z",
   "analysis_finished": "2026-10-02T11:50:36Z",
   "case": {
     "name": "sample-516a10a3",
     "input_path": "...\\examples\\sample.pcap",
-    "input_sha256": "428cda8656383bf74e4ddfcfe1744e5dbc40635215cb791a26cef0e52a57f1af",
-    "input_size": 26094,
+    "input_sha256": "559f9938efd654267d477ee4798a01b43df4e29f04f93c9bc698082f13e597fc",
+    "input_size": 27447,
     "input_format": "classic pcap, little-endian",
     "created": "2026-10-02T11:50:32Z",
     "status": "complete",
@@ -531,7 +694,7 @@ is a real dissector name and not a protocol BADNET invented.
     "notes": []
   },
   "tools": {
-    "badnet": "1.0.0",
+    "badnet": "2.0.0",
     "python": "3.12.10",
     "platform": "Windows 11 (AMD64)",
     "externals": { "tshark": "TShark (Wireshark) 4.6.8 ...", "capinfos": "..." }
@@ -547,7 +710,7 @@ is a real dissector name and not a protocol BADNET invented.
     "summary": "summary.txt"
   },
   "datasets": {
-    "connections": { "rows": 78, "bytes": 41080 },
+    "connections": { "rows": 79, "bytes": 41080 },
     "streams":     { "rows": 7,  "bytes": 3773 }
   },
   "runs": [ { "run": 1, "started": "...", "finished": "...", "status": "complete", "rows_before": {...} } ],
@@ -564,12 +727,21 @@ Re-analysing with `--force` **appends**. Rows from earlier runs are never
 rewritten or removed, because they are evidence:
 
 ```console
-$ badnet analyze examples/sample.pcap --case force-test --quiet
-run1 connections: 78   streams: 7
-$ badnet analyze examples/sample.pcap --case force-test --force --quiet
-run2 connections: 156  streams: 14
-$ badnet analyze examples/sample.pcap --case force-test --force --quiet
-run3 connections: 234  streams: 21
+$ badnet analyze examples/sample.pcap --case force-test
+...
+connections    79
+streams        7
+...
+
+$ badnet analyze examples/sample.pcap --case force-test --force
+...
+connections    79      # the printed counters are for THIS run only
+streams        7
+...
+
+$ python -c "import json; m=json.load(open('output/force-test/metadata.json')); \
+print(m['datasets']['connections']['rows'], m['datasets']['streams']['rows'])"
+158 14            # cumulative: two runs are already on disk
 ```
 
 `metadata.json` gains a `runs[]` entry per run, each recording `rows_before`, so
@@ -627,14 +799,16 @@ Three YAML files ship in `signatures/`:
 
 | File | Contents |
 | --- | --- |
-| `ctf_patterns.yaml` | Flag formats and CTF-specific markers |
+| `threat_patterns.yaml` | Ransomware, C2, exfiltration, lateral movement, exploit, credential, secret, endpoint and metadata indicators |
 | `secrets.yaml` | Credentials, API keys, tokens, private key headers |
 | `interesting_ports.yaml` | Port/service reference data |
 
-All 52 patterns are compiled and validated at load time; an invalid regex or a
+All 66 patterns are compiled and validated at load time; an invalid regex or a
 duplicate ID fails immediately with a clear message rather than silently
 matching nothing. Point `signature_dir` at your own directory to extend or
-replace them.
+replace them. The ransomware detector adds flow-level logic on top of the
+patterns: a single host writing to many SMB peers is read as possible
+ransomware fan-out, with the same hedged wording as every other finding.
 
 ---
 
@@ -672,17 +846,20 @@ credentials. It exists so you can see what output looks like before pointing
 BADNET at anything of your own.
 
 It is fully deterministic: regenerating it produces byte-identical output
-(SHA-256 `428cda8656383bf74e4ddfcfe1744e5dbc40635215cb791a26cef0e52a57f1af`),
+(SHA-256 `559f9938efd654267d477ee4798a01b43df4e29f04f93c9bc698082f13e597fc`),
 and a test asserts that.
 
-It contains 211 packets across 7 TCP streams and covers HTTP (three
-conversations), FTP with credentials, TLS, DNS, DHCP and an SMB2 handshake,
-along with DNS-tunnelling-like traffic and malformed packets.
+It contains 217 packets across 7 TCP streams and tells a fictional incident
+story: a ransomware note with a payment demand and a Tor portal, a C2 callback,
+an exploit attempt, credential theft, a leaked AWS key, FTP with credentials,
+TLS, DNS, DHCP and an SMB2 handshake, along with DNS-tunnelling-like traffic and
+malformed packets.
 
 ```console
 $ badnet info examples/sample.pcap
 $ badnet analyze examples/sample.pcap --case demo
 $ badnet auto examples/sample.pcap --case demo --force
+$ badnet trace examples/sample.pcap --stream 0 --follow
 
 $ # regenerate it yourself
 $ python tools/make_sample_pcap.py examples/sample.pcap
@@ -696,13 +873,16 @@ $ python tools/make_sample_pcap.py examples/sample.pcap
 $ pip install -e ".[dev]"
 
 $ .venv\Scripts\python.exe -m pytest tests -q
-64 passed
+190 passed
 
 $ .venv\Scripts\python.exe -m ruff check .
 All checks passed!
 
 $ .venv\Scripts\python.exe -m ruff format --check .
-51 files already formatted
+73 files already formatted
+
+$ .venv\Scripts\python.exe -m mypy badnet
+Success: no issues found in 62 source files
 ```
 
 The test suite runs the real pipeline over a freshly generated capture. It does
