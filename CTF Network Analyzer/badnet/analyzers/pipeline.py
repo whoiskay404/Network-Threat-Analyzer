@@ -73,6 +73,16 @@ class PipelineContext:
     """Human-readable list of features lost because a dependency is missing."""
     warnings: list[str] = field(default_factory=list)
     findings_sink: Callable[[], None] | None = None
+    _segments: dict[tuple[int, int], list] = field(default_factory=dict, repr=False)
+    _streams: dict[tuple, object] = field(default_factory=dict, repr=False)
+    """Memoised per-stream reassembly.
+
+    Reading one stream's segments costs a full ``tshark`` process launch, and
+    several phases want the same bytes (HTTP parsing, artifact carving, the
+    ``stream`` command).  Caching on the context keeps that to one launch per
+    stream instead of one per phase, which is the difference between a linear
+    and a quadratic number of subprocess calls on a capture with many streams.
+    """
 
     def __post_init__(self) -> None:
         """Pick the reader based on what is actually installed."""

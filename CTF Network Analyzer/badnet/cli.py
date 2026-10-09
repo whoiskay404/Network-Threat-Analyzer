@@ -390,14 +390,41 @@ def cmd_info(
 @handle_errors
 @with_globals
 def cmd_analyze(
-    globals: Globals, capture: Path = typer.Argument(..., help="Capture file to analyse.")
+    globals: Globals,
+    capture: Path = typer.Argument(..., help="Capture file to analyse."),
+    phase: list[str] = typer.Option(
+        None,
+        "--phase",
+        help=(
+            "Run only these phases (repeatable). Default: every implemented phase. "
+            "Use --phase info for a fast overview, or --phase http on a large capture "
+            "to skip carving."
+        ),
+    ),
 ) -> None:
     """Run the passive pipeline and write a case directory."""
+    from badnet.analyzers.orchestrator import IMPLEMENTED_PHASES, RESERVED_PHASES
     from badnet.commands import analyze as analyze_cmd
 
     ctx = RunContext(globals)
     ctx.setup_logging()
-    analyze_cmd.run(ctx, capture)
+
+    if phase:
+        known = tuple(IMPLEMENTED_PHASES)
+        reserved = [name for name in phase if name in RESERVED_PHASES]
+        if reserved:
+            raise UsageError(
+                f"phase(s) not implemented: {', '.join(sorted(reserved))}",
+                hint="available: " + ", ".join(known),
+            )
+        unknown = [name for name in phase if name not in known]
+        if unknown:
+            raise UsageError(
+                f"unknown phase(s): {', '.join(sorted(unknown))}",
+                hint="available: " + ", ".join(known),
+            )
+
+    analyze_cmd.run(ctx, capture, phases=tuple(phase) if phase else None)
 
 
 @app.command("auto")

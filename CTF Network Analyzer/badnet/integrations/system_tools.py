@@ -38,6 +38,18 @@ class MagicEntry:
     mime: str
     #: Length of a header field that must also be plausible (0 = skip the check).
     length_field: int = 0
+    carve: bool = True
+    """Whether this signature may also *start* a carved object.
+
+    A signature that identifies a file when it appears at offset 0 is not
+    automatically a reliable place to *begin* one.  Carving searches for the
+    signature anywhere in the data, so a short or ambiguous pattern like ``MZ``,
+    ``BM`` or ``#!`` matches ordinary ASCII text and manufactures artifacts out
+    of prose.  Such entries stay in the table for type identification and are
+    marked ``carve=False`` here.  Archive *trailers* (``PK\\x05\\x06``, the empty
+    -zip end-of-central-directory) are also excluded: they mark where an object
+    ends, not where one begins.
+    """
 
 
 #: Minimal but practical magic table.  Covers everything the extractor reports on.
@@ -46,7 +58,7 @@ BUILTIN_MAGIC: tuple[MagicEntry, ...] = (
     MagicEntry(0, b"\xff\xd8\xff", "JPEG image data", "image/jpeg"),
     MagicEntry(0, b"GIF87a", "GIF image data", "image/gif"),
     MagicEntry(0, b"GIF89a", "GIF image data", "image/gif"),
-    MagicEntry(0, b"BM", "PC bitmap image data", "image/bmp", 0),
+    MagicEntry(0, b"BM", "PC bitmap image data", "image/bmp", 0, carve=False),
     MagicEntry(0, b"%PDF-", "PDF document", "application/pdf"),
     MagicEntry(0, b"%!PS", "PostScript document", "application/postscript"),
     MagicEntry(0, b"\x1f\x8b", "gzip compressed data", "application/gzip"),
@@ -55,7 +67,7 @@ BUILTIN_MAGIC: tuple[MagicEntry, ...] = (
     MagicEntry(0, b"7z\xbc\xaf\x27\x1c", "7-zip archive data", "application/x-7z-compressed"),
     MagicEntry(0, b"Rar!\x1a\x07", "RAR archive data", "application/vnd.rar"),
     MagicEntry(0, b"PK\x03\x04", "Zip archive data", "application/zip"),
-    MagicEntry(0, b"PK\x05\x06", "Zip archive data (empty)", "application/zip"),
+    MagicEntry(0, b"PK\x05\x06", "Zip archive data (empty)", "application/zip", carve=False),
     MagicEntry(
         0,
         b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
@@ -63,7 +75,7 @@ BUILTIN_MAGIC: tuple[MagicEntry, ...] = (
         "application/x-ole-storage",
     ),
     MagicEntry(0, b"\x7fELF", "ELF binary", "application/x-executable"),
-    MagicEntry(0, b"MZ", "DOS/Windows executable (PE)", "application/x-dosexec"),
+    MagicEntry(0, b"MZ", "DOS/Windows executable (PE)", "application/x-dosexec", carve=False),
     MagicEntry(0, b"SQLite format 3\x00", "SQLite 3.x database", "application/vnd.sqlite3"),
     MagicEntry(0, b"\xca\xfe\xba\xbe", "Java class file", "application/java-vm"),
     MagicEntry(0, b"\xed\xab\xee\xdb", "Berkeley DB file", "application/x-berkeley-db"),
@@ -104,15 +116,19 @@ BUILTIN_MAGIC: tuple[MagicEntry, ...] = (
         "PEM OpenSSH private key",
         "application/x-pem-file",
     ),
-    MagicEntry(0, b"\x30\x82", "DER sequence (ASN.1)", "application/pkix-cert", 0),
-    MagicEntry(4, b"ftyp", "ISO base media (MP4/MOV)", "video/mp4"),
-    MagicEntry(0, b"<?xml ", "XML document text", "text/xml"),
-    MagicEntry(0, b"#!", "script text executable", "text/x-script"),
+    MagicEntry(0, b"\x30\x82", "DER sequence (ASN.1)", "application/pkix-cert", 0, carve=False),
+    MagicEntry(4, b"ftyp", "ISO base media (MP4/MOV)", "video/mp4", carve=False),
+    MagicEntry(0, b"<?xml ", "XML document text", "text/xml", carve=False),
+    MagicEntry(0, b"#!", "script text executable", "text/x-script", carve=False),
     MagicEntry(0, b"%!PS", "PostScript document", "application/postscript"),
 )
 
 #: Application types tshark's ``--export-objects`` can write, in probe order.
 EXPORT_PROTOCOLS = ("http", "smb", "dicom", "smtp", "pop", "imap", "tftp", "ftp-data", "imf")
+
+#: Subset of :data:`BUILTIN_MAGIC` whose signatures are strong enough to also
+#: *start* a carved object.  Precomputed because carving calls it once per run.
+CARVE_MAGIC: tuple[MagicEntry, ...] = tuple(e for e in BUILTIN_MAGIC if e.carve)
 
 
 @dataclass(slots=True)

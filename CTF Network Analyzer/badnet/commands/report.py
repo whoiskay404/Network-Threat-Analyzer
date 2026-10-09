@@ -1,11 +1,19 @@
-"""``badnet report`` - render a self-contained offline HTML case report.
+"""``badnet report`` - render the offline case reports.
 
 The target may be a capture file or an existing case directory.  Given a capture
 the pipeline runs first; given a case the report is rebuilt from what is already
 on disk, so a report can be regenerated no matter how old the case is.
 
-Output is ``report.html`` (self-contained, no network requests) plus
-``report.json`` (the same data, machine-readable) at the root of the case.
+Three files land at the root of the case:
+
+* ``report.html`` - the well-made reading copy: table of contents, host
+  inventory, protocols, HTTP activity, search queries, findings by severity;
+* ``report.txt`` - the same facts as greppable plain text, one record per line
+  with a leading keyword (``HOST``, ``QUERY``, ``FINDING`` ...);
+* ``report.json`` - the same data, machine-readable.
+
+``analyze`` and ``auto`` write all three automatically; this command re-renders
+them from an existing case without re-analysing.
 """
 
 from __future__ import annotations
@@ -14,10 +22,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from badnet.analyzers.orchestrator import run_case
-from badnet.commands.auto import rank
-from badnet.models.case import REPORT_HTML, REPORT_JSON, utc_now_iso
+from badnet.models.case import REPORT_HTML, REPORT_JSON, REPORT_TXT, utc_now_iso
 from badnet.reporting import terminal as term
+from badnet.reporting.digest import compute_sections
 from badnet.reporting.html import ReportData, render
+from badnet.reporting.text import render_text
 from badnet.storage.casestore import CaseStore
 from badnet.utils.filesystem import human_size, safe_join
 from badnet.utils.logging import get_logger
@@ -29,7 +38,7 @@ log = get_logger("commands.report")
 
 
 def run(ctx: RunContext, target: Path, *, top: int | None = None) -> Path:
-    """Render ``report.html`` into the case and return its path."""
+    """Render the reports into the case and return the HTML path."""
     top_n = top or ctx.g.limit or ctx.config.output.top_n
 
     if (target / "metadata.json").is_file():
@@ -60,24 +69,18 @@ def run(ctx: RunContext, target: Path, *, top: int | None = None) -> Path:
         store = result.case
         data = _from_result(ctx, result, top_n=top_n)
 
-    case_dir = store.case.directory
-    html_path = safe_join(case_dir, REPORT_HTML)
-    json_path = safe_join(case_dir, REPORT_JSON)
-    html_path.write_text(render(data), encoding="utf-8")
-    json_path.write_text(_json_text(data), encoding="utf-8")
-
-    store.metadata.options["report"] = REPORT_HTML
-    store.metadata.options["report_json"] = REPORT_JSON
-    store.write_metadata()
+    html_path, text_path, json_path = _write_all(store, data)
 
     if ctx.g.wants_json:
         ctx.emit_json(
             {
-                "case_dir": str(case_dir),
+                "case_dir": str(store.case.directory),
                 "report": str(html_path),
+                "report_text": str(text_path),
                 "report_json": str(json_path),
                 "bytes": html_path.stat().st_size,
                 "findings": len(data.findings),
+                "hosts": len(data.hosts),
                 "streams": len(data.streams),
                 "artifacts": len(data.artifacts),
             }
@@ -86,14 +89,45 @@ def run(ctx: RunContext, target: Path, *, top: int | None = None) -> Path:
 
     ctx.banner(store.case.name)
     term.section(ctx.console(), "Report")
-    ctx.console().print(f"  [cyan]{html_path}[/cyan]")
+    ctx.console().print(f"  [cyan]{html_path}[/cyan]  [dim](open in a browser)[/dim]")
     ctx.console().print(
-        f"  [dim]also wrote[/dim] {json_path.name}  [dim]({human_size(html_path.stat().st_size)})[/dim]"
+        f"  [cyan]{text_path}[/cyan]  [dim](grep-able: grep '^HOST' {text_path.name})[/dim]"
     )
     ctx.console().print(
-        "  [dim]self-contained: no scripts, styles or images are loaded from the network[/dim]"
+        f"  [dim]also wrote {json_path.name} "
+        f"({human_size(html_path.stat().st_size)} html); "
+        "self-contained: no scripts, styles or images load from the network[/dim]"
     )
     return html_path
+
+
+def write_reports(ctx: RunContext, result, *, top_n: int | None = None) -> list[Path]:
+    """Write ``report.html`` / ``report.txt`` / ``report.json`` after a run.
+
+    Shared by ``analyze`` and ``auto`` so every full run leaves the readable
+    reports next to the datasets, without needing a second command.
+    """
+    top_n = top_n or ctx.g.limit or ctx.config.output.top_n
+    data = _from_result(ctx, result, top_n=top_n)
+    html_path, text_path, _ = _write_all(result.case, data)
+    return [html_path, text_path]
+
+
+def _write_all(store: CaseStore, data: ReportData) -> tuple[Path, Path, Path]:
+    """Render and persist all three report files into the case directory."""
+    case_dir = store.case.directory
+    html_path = safe_join(case_dir, REPORT_HTML)
+    text_path = safe_join(case_dir, REPORT_TXT)
+    json_path = safe_join(case_dir, REPORT_JSON)
+    html_path.write_text(render(data), encoding="utf-8")
+    text_path.write_text(render_text(data), encoding="utf-8")
+    json_path.write_text(_json_text(data), encoding="utf-8")
+
+    store.metadata.options["report"] = REPORT_HTML
+    store.metadata.options["report_text"] = REPORT_TXT
+    store.metadata.options["report_json"] = REPORT_JSON
+    store.write_metadata()
+    return html_path, text_path, json_path
 
 
 # ------------------------------------------------------------------ builders
@@ -101,19 +135,31 @@ def run(ctx: RunContext, target: Path, *, top: int | None = None) -> Path:
 
 def _from_result(ctx: RunContext, result, *, top_n: int) -> ReportData:
     info = result.info
+    ips = {c.a_ip for c in result.connections} | {c.b_ip for c in result.connections}
     facts = [
         ("packets", info.packet_count if info.packet_count is not None else "unknown"),
         ("duration", f"{info.duration:.3f} s" if info.duration else "unknown"),
         ("capture size", human_size(info.file_size)),
         ("format", info.file_format_detail or info.capture_format),
+        ("hosts", len(ips)),
         ("connections", len(result.connections)),
         ("TCP streams", len(result.streams)),
+        ("HTTP requests", getattr(result.http_stats, "requests", 0)),
         ("files recovered", len(result.artifacts)),
         ("findings", len(result.findings)),
         ("reader", result.ctx.reader),
         ("analysis time", f"{result.duration:.2f} s"),
     ]
     search_hits = list(result.case.read("search"))
+    findings = [f.to_dict() for f in result.findings]
+    # Connections come from memory (one clean run); HTTP exchanges only ever
+    # live on disk, which is where the http phase wrote them.
+    sections = compute_sections(
+        connections=[c.to_dict() for c in result.connections],
+        exchanges=list(result.case.read("http")),
+        findings=findings,
+        top_n=top_n,
+    )
     return ReportData(
         case_name=result.case.case.name,
         input_path=info.path,
@@ -126,7 +172,7 @@ def _from_result(ctx: RunContext, result, *, top_n: int) -> ReportData:
         degraded=list(result.ctx.degraded),
         warnings=list(result.ctx.warnings),
         facts=facts,
-        findings=[f.to_dict() for f in rank(result.findings)],
+        findings=sections.findings,
         protocols=[
             {"name": p.name, "packets": p.packets, "bytes": p.bytes} for p in info.protocols
         ],
@@ -137,6 +183,11 @@ def _from_result(ctx: RunContext, result, *, top_n: int) -> ReportData:
         streams=[s.to_dict() for s in result.streams],
         artifacts=[a.to_dict() for a in result.artifacts],
         search_hits=search_hits,
+        hosts=sections.hosts,
+        http_requests=sections.http_requests,
+        search_queries=sections.search_queries,
+        http_stats=sections.http_stats,
+        severity_counts=sections.severity_counts,
         top_n=top_n,
     )
 
@@ -151,12 +202,19 @@ def _from_case(ctx: RunContext, store: CaseStore, *, top_n: int) -> ReportData:
     artifacts = list(store.read("files"))
     search_hits = list(store.read("search"))
     connections = list(store.read("connections"))
+    exchanges = list(store.read("http"))
+    sections = compute_sections(
+        connections=connections, exchanges=exchanges, findings=findings, top_n=top_n
+    )
 
+    hosts = {row["ip"] for row in sections.hosts}
     facts = [
         ("capture size", human_size(case.input_size)),
         ("format", case.input_format or "unknown"),
+        ("hosts", len(hosts)),
         ("connections", len(connections)),
         ("TCP streams", len(streams)),
+        ("HTTP requests", sections.http_stats.get("requests", 0)),
         ("files recovered", len(artifacts)),
         ("findings", len(findings)),
         ("analysis time", f"{options.get('pipeline_seconds', '-')} s"),
@@ -181,11 +239,16 @@ def _from_case(ctx: RunContext, store: CaseStore, *, top_n: int) -> ReportData:
         degraded=list(options.get("degraded") or []),
         warnings=list(case.warnings),
         facts=facts,
-        findings=findings,
+        findings=sections.findings,
         protocols=protocols,
         streams=streams,
         artifacts=artifacts,
         search_hits=search_hits,
+        hosts=sections.hosts,
+        http_requests=sections.http_requests,
+        search_queries=sections.search_queries,
+        http_stats=sections.http_stats,
+        severity_counts=sections.severity_counts,
         top_n=top_n,
     )
 
@@ -211,8 +274,15 @@ def _json_text(data: ReportData) -> str:
         "facts": dict(data.facts),
         "warnings": data.warnings,
         "degraded": data.degraded,
+        "hosts": data.hosts,
         "findings": data.findings,
+        "severity_counts": data.severity_counts,
         "protocols": data.protocols,
+        "http": {
+            "stats": data.http_stats,
+            "requests": data.http_requests,
+            "search_queries": data.search_queries,
+        },
         "streams": data.streams,
         "artifacts": data.artifacts,
         "search_hits": data.search_hits,

@@ -14,43 +14,51 @@ capture, and every byte of capture content is treated as untrusted hostile input
 
 ## Status
 
-This is **Phase 1 of a six-phase build**. Phase 1 is complete and verified; the
-later phases are not implemented yet. This section is the single most important
-one in this README, because it separates what BADNET does today from what it is
-planned to do.
+BADNET is functionally complete for its scope: every command documented below
+exists and works. The table separates what runs today from what is still
+reserved.
 
 ### Working now
 
 | Area | What BADNET actually does today |
 | --- | --- |
 | `info` | File facts, capture timing, protocol hierarchy, top talkers and ports |
-| `analyze` | Builds a case directory: capture facts, connection table, TCP stream table |
-| `auto` | Runs the pipeline, then prints an investigation summary and ranked findings |
+| `analyze` | Builds a case directory: capture facts, connections, TCP streams, HTTP exchanges, recovered files and findings |
+| `auto` | Runs the pipeline, then prints an investigation summary, ranked findings and copy-pasteable follow-ups |
+| `stream` | Lists TCP streams, or dumps and previews one by `--id`; `--carve` recovers objects from it |
+| `search` | Regex or literal sweep across every reassembled TCP stream, recorded as a dataset |
+| `report` | Self-contained offline `report.html` (and `report.json`) rebuilt from an existing case |
 | `config` | Prints the effective configuration, or writes a documented YAML template |
 | `doctor` | Reports every dependency, its version, and what degrades without it |
 | `version` | Prints the version (`--json` supported) |
 | TCP reassembly | Full in-order reconstruction of both directions of every TCP stream, with correct client/server orientation even when the capture starts mid-stream |
+| HTTP analysis | Requests, responses, headers, cookies and auth; finds cleartext credentials, internal hostnames and indicators |
+| File recovery | Magic-based carving of both directions of every stream, ZIP-aware so an archive is recovered whole rather than shredded per member |
+| Container scanning | Recovered files are opened (ZIP and gzip, recursively) and their contents scanned, so a flag compressed inside an archive is reported |
 | Signatures | 3 YAML files, 52 regex patterns, all validated and compiled at load |
 | Case storage | Append-only NDJSON plus `metadata.json`. No SQLite anywhere |
 
 ### Not implemented yet
 
-These are planned. Commands and flags below that do not exist are marked as
-such wherever they appear.
-
 | Planned | Notes |
 | --- | --- |
-| `badnet stream` | Per-stream object dumping. **Does not exist yet** — `auto` currently *suggests* it. |
-| `badnet search` | Regex sweep across the capture. **Does not exist yet** — `auto` currently *suggests* it. |
-| `report.html` | Offline HTML report. **Does not exist yet** — `auto` currently *suggests* it. |
-| Artifact extraction | `files/`, `http/`, `dns/`, `tls/` case directories are created but stay empty: `files recovered 0`. |
-| Nmap integration | The `nmap/` case directory exists and `nmap` is detected, but no scan is run. Phase 1 is passive only. |
-| HTTP/DNS/TLS detail parsers | `badnet/models/{http,dns,tls}.py` define the schemas; the per-record parsers land in Phase 2. |
-| Content decoding | `max_decode_depth`, gzip bomb ratio limits and friends are configured but not yet applied to extracted data. |
+| `dns` phase | `dns.ndjson` is a reserved dataset name. Requesting it explicitly is a usage error, not a silent no-op |
+| `tls` phase | Same as `dns`: reserved, and rejected if requested |
+| Nmap integration | The `nmap/` directory is created and `nmap` is detected by `doctor`, but BADNET runs no scan. It stays passive |
+| Protocol-aware HTTP body extraction | Files are recovered by carving streams, not by walking `Content-Disposition` or response bodies. A `.sql` or `.txt` body with no recognisable header is only found if `search` matches inside it |
 
-Because artifacts are not extracted yet, `analyze` and `auto` legitimately
-report `artifacts 0` and `findings 0` on **every** capture. Those counters are
-wired up and correct; they are simply always zero at this phase.
+### Choosing what runs
+
+`analyze` runs every implemented phase by default. Use `--phase` (repeatable) to
+narrow or skip work:
+
+```console
+$ badnet analyze capture.pcap --phase info            # fast overview, no carving
+$ badnet analyze capture.pcap --phase http --phase files
+```
+
+Asking for a reserved or misspelled phase fails with the list of valid names
+rather than quietly doing nothing.
 
 ---
 
@@ -68,7 +76,7 @@ wired up and correct; they are simply always zero at this phase.
 
 | Component | If missing |
 | --- | --- |
-| `nmap` | No service probing. Phase 1 does not use it regardless. |
+| `nmap` | No service probing. BADNET stays passive, so it is detected but never run |
 | `file(1)` | File-type detection falls back to BADNET's built-in table |
 | `strings(1)` | Falls back to BADNET's built-in scanner (same output, slower) |
 | `python-magic` | Falls back to `file(1)`, then to the built-in table |
@@ -244,30 +252,40 @@ value  packets
 
 ### `badnet analyze CAPTURE`
 
-Runs the passive pipeline and writes a case directory.
+Runs the passive pipeline and writes a case directory. Every implemented phase
+runs by default; use `--phase` (repeatable) to narrow or skip work.
 
 ```console
 $ badnet analyze examples/sample.pcap
-+--------------------------------------+
-| BADNET  v1.0.0  Network CTF Analyzer |
-+---------- sample-516a10a3 -----------+
+╭──────────────────────────────────────╮
+│ BADNET  v1.0.0  Network CTF Analyzer │
+╰────────── sample-516a10a3 ───────────╯
 
--------------------------------- What happened --------------------------------
-capture      examples\sample.pcap
-size         25.5 KiB
-format       classic pcap, little-endian
-packets      211
-connections  78
-streams      7
-artifacts    0
-findings     0
-reader       tshark
-elapsed      3.61s
+──────────────────────────────── What happened ─────────────────────────────────
+capture        examples/sample.pcap
+size           25.5 KiB
+format         classic pcap, little-endian
+packets        211
+connections    78
+streams        7
+HTTP requests  8
+artifacts      2
+findings       20
+reader         tshark
+elapsed        4.45s
 
---------------------------------- Case output ---------------------------------
-  output\sample-516a10a3
+───────────────────────────────── Case output ──────────────────────────────────
+  output/sample-516a10a3
   summary: summary.txt   metadata: metadata.json   data: *.ndjson
 ```
+
+```console
+$ badnet analyze examples/sample.pcap --phase info    # fast overview, no carving
+$ badnet analyze examples/sample.pcap --phase http --phase files
+```
+
+`analyze` and `auto` share one phase default, so both always write the same case
+layout for the same capture.
 
 ### `badnet auto CAPTURE`
 
@@ -276,36 +294,52 @@ Writes the same case directory as `analyze`.
 
 ```console
 $ badnet auto examples/sample.pcap
-+--------------------------------------+
-| BADNET  v1.0.0  Network CTF Analyzer |
-+---------- sample-516a10a3 -----------+
+╭──────────────────────────────────────╮
+│ BADNET  v1.0.0  Network CTF Analyzer │
+╰────────── sample-516a10a3 ───────────╯
 
--------------------------------- What happened --------------------------------
+────────────────────────────── What happened ───────────────────────────────
 capture           25.5 KiB classic pcap, little-endian
 packets           211
 duration          9.11 s
 hosts seen        6
 connections       78
 TCP streams       7
-files recovered   0
-hashed artifacts  0
+HTTP requests     8
+files recovered   2
+hashed artifacts  2
 reader            tshark
 
--------------------------------- Findings  (0) --------------------------------
-  No indicator matched the configured signatures in this capture.
-
-------------------------- Suggested manual follow-ups ------------------------
-  $ badnet stream ...\sample.pcap --id 0   # http 10.10.10.50:49152 -> ...
-  $ badnet search ...\sample.pcap --regex 'flag\{|password|token'  # sweep everything
-  $ less output\sample-516a10a3\report.html   # full offline report
+────────────────────────────── CTF FINDINGS  (20) ──────────────────────────────
+     category    title              sev     evidence           source
+[!]  flag        Possible CTF flag  high    flag{unit_testing  stream 0 response
+                 (brace form)               _is_great}         200
+[!]  flag        Possible CTF flag  high    flag{inside_the_z  stream1_server_t…
+                 (brace form)               ip}
+[~]  flag        Possible CTF flag  medium  ctf-challenge      stream 0 request
+                 (prefixed form)                               GET /index.html
+[~]  credential  Authorization      medium  Basic              stream 0 request
+                 header observed            YW************M=   POST /login
+[~]  credential  Possible password  medium  pass=supersecret1  stream 0 request
+                 in cleartext               23                 POST /login
+[!]  secret      Possible AWS       high    AKIAIOSFODNN7EXAM  stream 0 response
+                 access key id              PLE                200
+...
 ```
+
+> The second finding is the interesting one. `flag{inside_the_zip}` was never
+> sent in the clear — it arrived compressed inside a zip on stream 1. BADNET
+> carved the archive, opened it, and scanned its members, so the flag is
+> reported with its full provenance (`...zip!readme.txt`) rather than being
+> missed or left for you to find by hand.
 
 `--ctf` (default) ranks findings flags → credentials → secrets → artifacts →
 endpoints → anomalies → unusual ports. Use `--no-ctf` for the neutral ordering.
 
-> The follow-up suggestions above reference `badnet stream`, `badnet search`
-> and `report.html`. **None of those exist yet** — they are Phase 2+ commands.
-> The suggestions are forward-looking, not runnable today.
+> Every follow-up suggestion is a real, runnable command. Each is printed on a
+> single line so it can be copied and pasted whole — a wrapped path would fail
+> when actually executed. `auto` only suggests commands that exist and files
+> that were really produced by the run.
 
 ### `badnet config [TEMPLATE_PATH]`
 
@@ -331,6 +365,61 @@ $ badnet version --json
 }
 ```
 
+### `badnet stream CAPTURE`
+
+Lists every TCP stream, or dumps one by `--id`. Dumping writes the reassembled
+bytes into the case `streams/` directory and, with `--carve`, recovers embedded
+files by magic bytes into `files/`.
+
+```console
+$ badnet stream capture.pcap                     # list streams
+$ badnet stream capture.pcap --id 0 --carve     # dump stream 0 and recover files
+$ badnet stream capture.pcap --id 1 --direction s2c --hex
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--id N` | Dump this stream instead of listing |
+| `--direction` | `c2s`, `s2c` or `both` (default) |
+| `--carve` | Also carve embedded files into `files/` |
+| `--hex` | Hex dump instead of a text preview |
+
+Stream reassembly is memoised per case, so dumping a stream that `analyze` has
+already read costs no extra `tshark` invocation.
+
+### `badnet search TARGET`
+
+Sweeps every reassembled TCP stream for a pattern and records the hits.
+`TARGET` may be a capture or an existing case directory — pointing at a case
+reuses it instead of re-reading the capture.
+
+```console
+$ badnet search capture.pcap --regex 'flag\{|password|token'
+$ badnet search output/sample-516a10a3 --literal 'BEGIN PRIVATE KEY'
+$ badnet search capture.pcap --regex 'admin' -i --max-hits 20
+```
+
+Hits are written to `search.ndjson` with the stream, direction, byte offset and
+surrounding context.
+
+> `--literal` bypasses the regex engine entirely. Because capture content is
+> hostile input, prefer it whenever the text you want is known exactly; a
+> pathological pattern can still be slow to match, and `limits.regex_timeout_ms`
+> bounds the total matching time.
+
+### `badnet report TARGET`
+
+Writes a self-contained `report.html` (plus `report.json`) into the case. Like
+`search`, it rebuilds from an existing case when given a directory.
+
+```console
+$ badnet report output/sample-516a10a3
+$ badnet report capture.pcap --top 50
+```
+
+The HTML is a single file: no scripts, styles, fonts or images are loaded from
+the network, so it opens and reads correctly on an air-gapped machine.
+
 ---
 
 ## What the results actually contain
@@ -342,21 +431,23 @@ output/sample-516a10a3/
 ├── metadata.json           run provenance, tool versions, config, dataset stats
 ├── summary.txt             the text summary shown above
 ├── connections.ndjson      one row per connection (5-tuple)
+├── findings.ndjson         one row per finding, from HTTP *and* recovered files
 ├── streams/
 │   └── streams.ndjson      one row per TCP stream
-├── dns/
-│   └── dns.ndjson          (empty — DNS records land in Phase 2)
 ├── http/
-│   └── http.ndjson         (empty — HTTP objects land in Phase 2)
-├── tls/
-│   └── tls.ndjson          (empty — TLS records land in Phase 2)
+│   └── http.ndjson         one row per request/response exchange
 ├── files/
-│   ├── files.ndjson        (empty — extraction lands in Phase 2)
-│   └── strings.ndjson      (empty — strings land with extraction)
+│   ├── files.ndjson        one row per recovered artifact, with hashes
+│   ├── stream1_..._77.png  the recovered files themselves
+│   └── stream1_..._9e.zip
 ├── hashes/
-│   └── hashes.ndjson       (empty — written alongside artifacts)
+│   └── hashes.ndjson       one row per artifact digest (MD5/SHA-1/SHA-256)
+├── dns/
+│   └── dns.ndjson          (empty — reserved phase)
+├── tls/
+│   └── tls.ndjson          (empty — reserved phase)
 ├── nmap/
-│   └── nmap.ndjson         (empty — Phase 1 is passive)
+│   └── nmap.ndjson         (empty — BADNET is passive)
 └── logs/
     └── badnet.log             written only with --debug
 ```
@@ -364,8 +455,15 @@ output/sample-516a10a3/
 The directory skeleton is created up front so the case layout is stable and
 predictable even while a dataset is still empty. BADNET reserves 11 dataset
 names — `packets`, `connections`, `dns`, `http`, `tls`, `streams`, `files`,
-`strings`, `hashes`, `findings` and `nmap` — of which Phase 1 currently writes
-only `connections` and `streams`.
+`strings`, `hashes`, `findings` and `nmap` — of which a full run writes
+`connections`, `streams`, `http`, `files`, `hashes` and `findings`. `dns`, `tls`
+and `nmap` stay empty; `packets` and `strings` are populated only by phases that
+are not part of the default run.
+
+Recovery is bounded on purpose. Carving stops after `MAX_CARVE_STREAMS` (2000)
+streams, objects longer than `limits.max_artifact_size` are stored truncated with
+`truncated=true`, and every archive is opened with member-count, depth, byte and
+compression-ratio caps, so a hostile capture cannot exhaust memory or disk.
 
 ### NDJSON format
 

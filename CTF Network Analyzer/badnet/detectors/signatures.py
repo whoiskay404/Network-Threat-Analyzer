@@ -8,8 +8,12 @@ rows.
 
 from __future__ import annotations
 
+import logging
+
 from badnet.models.finding import Category, Confidence, Finding, Severity
 from badnet.signatures import Signature, SignatureSet
+
+log = logging.getLogger("badnet.detectors.signatures")
 
 #: Most matches kept per signature, per text blob.
 DEFAULT_MAX_MATCHES = 10
@@ -60,8 +64,43 @@ def scan_text(
                 )
             )
             if len(findings) >= max_findings:
-                return findings
-    return findings
+                return suppress_shadowed(findings)
+    return suppress_shadowed(findings)
+
+
+def suppress_shadowed(findings: list[Finding]) -> list[Finding]:
+    """Drop findings that only re-report the same span at lower confidence.
+
+    The pattern set deliberately contains broad fallbacks next to specific ones:
+    ``flag_brace`` (high confidence) and ``flag_generic_brace`` (a catch-all for
+    anything brace-delimited) both match ``flag{...}``.  Reporting both is noise -
+    the weak one adds nothing the strong one has not already said, and it trains
+    the reader to skim past the table.
+
+    Only *strictly* lower confidence is suppressed, so two equally credible
+    findings about the same bytes both survive and nothing is hidden.
+    """
+    best: dict[tuple[str, str, str], tuple[int, int]] = {}
+    for finding in findings:
+        key = (finding.source, finding.evidence, str(finding.category))
+        rank = (int(finding.severity.rank), int(finding.confidence.rank))
+        current = best.get(key)
+        if current is None or rank > current:
+            best[key] = rank
+
+    kept: list[Finding] = []
+    for finding in findings:
+        key = (finding.source, finding.evidence, str(finding.category))
+        rank = (int(finding.severity.rank), int(finding.confidence.rank))
+        if rank < best[key]:
+            log.debug(
+                "suppressing %r: %s already reports this span with higher confidence",
+                finding.title,
+                key[1],
+            )
+            continue
+        kept.append(finding)
+    return kept
 
 
 def finding_from_match(

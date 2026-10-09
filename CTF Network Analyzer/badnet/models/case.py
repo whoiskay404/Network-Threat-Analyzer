@@ -43,6 +43,7 @@ DATASETS: dict[str, tuple[str, str]] = {
 METADATA_FILE = "metadata.json"
 SUMMARY_FILE = "summary.txt"
 REPORT_HTML = "report.html"
+REPORT_TXT = "report.txt"
 REPORT_JSON = "report.json"
 
 

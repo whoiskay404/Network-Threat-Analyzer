@@ -11,13 +11,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from badnet.analyzers import extract
 from badnet.analyzers import http as http_analyzer
 from badnet.analyzers import pcap as pcap_analyzer
 from badnet.analyzers import protocols as protocols_analyzer
 from badnet.analyzers import tcp as tcp_analyzer
 from badnet.analyzers.pipeline import PipelineContext, validate_input
 from badnet.config import Config
+from badnet.detectors import artifacts as artifact_detector
 from badnet.detectors import http as http_detector
+from badnet.errors import AnalysisError, UsageError
 from badnet.models.finding import Finding
 from badnet.models.pcapinfo import PcapInfo
 from badnet.signatures import load_signatures
@@ -26,6 +29,11 @@ from badnet.utils.hashing import hash_file
 from badnet.utils.logging import get_logger
 
 log = get_logger("orchestrator")
+
+#: Upper bound on streams carved in one run.  Carving is bounded per stream, but
+#: the number of streams is a property of the capture, so the total is capped
+#: too rather than trusting a hostile file to stay small.
+MAX_CARVE_STREAMS = 2000
 
 
 @dataclass(slots=True)
@@ -53,6 +61,37 @@ class CaseResult:
         return self.case.case.directory
 
 
+#: Phases that are recognised but have no analyser behind them yet.  Asking for
+#: one is a configuration mistake, so it is reported rather than silently ignored.
+RESERVED_PHASES = ("dns", "tls")
+
+
+def _reject_unimplemented_phases(phases) -> None:
+    """Raise for a reserved-but-unimplemented phase instead of quietly skipping it.
+
+    Silently doing nothing is how a tool convinces a user it checked something it
+    never checked, so an unimplemented phase is an error naming what to use.
+    """
+    unsupported = [name for name in RESERVED_PHASES if name in phases]
+    if not unsupported:
+        return
+    raise UsageError(
+        f"phase(s) {', '.join(unsupported)} are not implemented yet",
+        hint="run the phases that exist: " + ", ".join(IMPLEMENTED_PHASES),
+    )
+
+
+#: Every phase this build actually runs, in order.
+IMPLEMENTED_PHASES: tuple[str, ...] = (
+    "info",
+    "protocols",
+    "connections",
+    "streams",
+    "http",
+    "files",
+)
+
+
 def run_case(
     pcap: Path | str,
     *,
@@ -64,25 +103,18 @@ def run_case(
     keylog: str | Path | None = None,
     progress=None,
     on_case_created=None,
-    phases: tuple[str, ...] = (
-        "info",
-        "protocols",
-        "connections",
-        "streams",
-        "dns",
-        "http",
-        "tls",
-        "files",
-    ),
+    phases: tuple[str, ...] | None = None,
 ) -> CaseResult:
     """Analyse *pcap* and populate a case directory.
 
     Parameters
     ----------
     phases:
-        Subset of the pipeline to run.  ``http`` is implemented; ``dns``/``tls``/
-        ``files`` are implemented in later phases of the build and are skipped
-        with a log message when they are not registered yet.
+        Subset of the pipeline to run.  ``None`` (the default) means every
+        implemented phase in :data:`IMPLEMENTED_PHASES`, which is the single
+        source of truth for what a full run covers.  ``dns`` and ``tls`` are
+        reserved dataset names that are recognised but not yet analysed, so
+        asking for them is a usage error rather than a silent no-op.
     on_case_created:
         Called with the case :class:`~pathlib.Path` as soon as the directory
         exists, before any analysis runs.  The CLI uses this to attach a log
@@ -95,6 +127,9 @@ def run_case(
     """
     started = time.monotonic()
     path, fmt_kind, fmt_detail = validate_input(pcap)
+    if phases is None:
+        phases = IMPLEMENTED_PHASES
+    _reject_unimplemented_phases(phases)
 
     name = case_name or _default_case_name(path)
     out_dir = Path(output_dir) if output_dir else Path(config.output_dir)
@@ -208,6 +243,123 @@ def _run_phases(
     _record(result, "http")
     if "http" in phases:
         _run_http(result, store, streams)
+
+    # ----------------------------------------------------------- phase: files
+    _record(result, "files")
+    if "files" in phases:
+        _run_files(result, store, streams)
+
+
+def _run_files(result: CaseResult, store: CaseStore, streams) -> None:
+    """Carve recoverable files out of every reassembled TCP stream.
+
+    This is magic-byte carving, not protocol parsing: an object starts at a
+    recognised file signature and runs to the next signature or to the end of
+    the captured stream, and every artifact records how its boundary was
+    decided.  Reassembly results are memoised on the context, so streams already
+    read by the HTTP phase are not re-read.
+    """
+    ctx = result.ctx
+    if not streams:
+        ctx.warn("files phase requested but no streams were tracked; nothing to carve")
+        return
+
+    candidates = list(streams)
+    if len(candidates) > MAX_CARVE_STREAMS:
+        ctx.warn(
+            f"{len(candidates)} TCP streams present; carving the first {MAX_CARVE_STREAMS} "
+            "(use --max-packets or a smaller capture to narrow the run)"
+        )
+        candidates = candidates[:MAX_CARVE_STREAMS]
+
+    max_object = ctx.config.limits.max_artifact_size
+    files_dir = result.case_dir / "files"
+    artifacts: list = []
+
+    for stream in candidates:
+        client = (stream.client_ip, stream.client_port, stream.server_ip, stream.server_port)
+        server = (stream.server_ip, stream.server_port, stream.client_ip, stream.client_port)
+        try:
+            data = tcp_analyzer.reassemble_stream(
+                ctx, stream.stream_id, client=client, server=server, max_bytes=max_object
+            )
+        except AnalysisError as exc:
+            # The overwhelming majority of streams are pure ACK chatter with no
+            # payload at all; that is normal, not a problem worth reporting.
+            log.debug("stream %d not carved: %s", stream.stream_id, exc)
+            continue
+
+        for name, blob, direction in (
+            ("client_to_server", data.client_to_server, data.client),
+            ("server_to_client", data.server_to_client, data.server),
+        ):
+            if not blob:
+                continue
+            carved = extract.carve(
+                blob,
+                stream_id=stream.stream_id,
+                direction=name,
+                max_object_bytes=max_object,
+                missing_bytes=direction.missing_bytes,
+            )
+            artifacts.extend(
+                extract.store(
+                    carved,
+                    blob,
+                    stream_id=stream.stream_id,
+                    direction=name,
+                    files_dir=files_dir,
+                    max_object_bytes=max_object,
+                )
+            )
+
+    if not artifacts:
+        return
+
+    with store.dataset("files") as writer:
+        writer.write_many(artifacts)
+    with store.dataset("hashes") as writer:
+        writer.write_many(
+            {
+                "name": a.name,
+                "size": a.size,
+                "md5": a.md5,
+                "sha1": a.sha1,
+                "sha256": a.sha256,
+                "mime": a.mime,
+                "detected_type": a.detected_type,
+                "method": a.method.value,
+                "stream_id": a.stream_id,
+                "stored_path": a.stored_path,
+            }
+            for a in artifacts
+        )
+    result.artifacts.extend(artifacts)
+    store.metadata.options["artifacts"] = {
+        "total": len(artifacts),
+        "total_bytes": sum(a.size for a in artifacts),
+        "truncated": sum(1 for a in artifacts if a.truncated),
+    }
+
+    # The interesting string is regularly one layer down inside a transferred
+    # archive, so scan what was recovered rather than stopping at the transfer.
+    signatures = load_signatures(ctx.config.effective_signature_dir)
+    content_findings: list[Finding] = []
+    for artifact in artifacts:
+        target = result.case_dir / "files" / (artifact.stored_path or artifact.name)
+        content_findings.extend(
+            artifact_detector.scan_artifact(
+                target, artifact, config=ctx.config, signatures=signatures
+            )
+        )
+    if content_findings:
+        result.findings.extend(content_findings)
+        with store.dataset("findings") as writer:
+            writer.write_many(content_findings)
+        store.metadata.options["findings_count"] = len(result.findings)
+        log.info("artifact content: %d finding(s)", len(content_findings))
+
+    log.info("files: %d artifact(s) carved from %d stream(s)", len(artifacts), len(candidates))
 
 
 def _run_http(result: CaseResult, store: CaseStore, streams) -> None:

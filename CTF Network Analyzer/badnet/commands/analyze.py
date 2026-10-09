@@ -26,7 +26,10 @@ def run(ctx: RunContext, capture: Path, *, phases: tuple[str, ...] | None = None
             max_packets=ctx.g.max_packets,
             progress=bar,
             on_case_created=ctx.log_callback(),
-            phases=phases or ("info", "protocols", "connections", "streams", "http"),
+            # Left as None so the orchestrator owns the default phase list.
+            # Hardcoding a second copy here previously let `analyze` and `auto`
+            # drift apart and write different case layouts for the same capture.
+            phases=phases,
         )
         bar.update(description="done", msg="")
 
@@ -38,11 +41,19 @@ def run(ctx: RunContext, capture: Path, *, phases: tuple[str, ...] | None = None
     # rely on summary.txt being there.
     write_summary(ctx, result)
 
+    # Readable reports are part of every full run, not an optional extra step:
+    # report.html for reading, report.txt for grepping.
+    from badnet.commands.report import write_reports
+
+    report_paths = write_reports(ctx, result)
+
     if ctx.g.wants_json:
         ctx.emit_json(
             {
                 "case_dir": str(case_dir),
                 "case": result.case.case.name,
+                "report": str(report_paths[0]),
+                "report_text": str(report_paths[1]),
                 "info": info.to_dict(),
                 "counts": {
                     "connections": len(result.connections),
@@ -85,7 +96,10 @@ def run(ctx: RunContext, capture: Path, *, phases: tuple[str, ...] | None = None
 
     term.section(console, "Case output")
     console.print(f"  [cyan]{case_dir}[/cyan]")
-    console.print(f"  summary: {SUMMARY_FILE}   metadata: metadata.json   data: *.ndjson")
+    console.print(
+        "  read   : report.html   grep: report.txt   summary: "
+        f"{SUMMARY_FILE}   metadata: metadata.json   data: *.ndjson"
+    )
     return result
 
 

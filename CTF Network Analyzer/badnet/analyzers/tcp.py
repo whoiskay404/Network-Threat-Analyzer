@@ -279,11 +279,23 @@ def read_segments(
     """Read every segment of one TCP stream.
 
     Prefers tshark with a per-stream display filter; falls back to the Scapy
-    reader when tshark is unavailable.
+    reader when tshark is unavailable.  Results are memoised on *ctx* because
+    reading a stream launches a subprocess, and more than one phase needs the
+    same segments.
+
+    The returned list is shared between callers and must be treated as
+    read-only; :func:`reassemble` only ever reads it.
     """
+    key = (int(stream_id), int(max_bytes))
+    cached = ctx._segments.get(key)
+    if cached is not None:
+        return cached
     if ctx.has_tshark():
-        return _read_segments_tshark(ctx, stream_id, max_bytes=max_bytes)
-    return _read_segments_scapy(ctx, stream_id, max_bytes=max_bytes)
+        segments = _read_segments_tshark(ctx, stream_id, max_bytes=max_bytes)
+    else:
+        segments = _read_segments_scapy(ctx, stream_id, max_bytes=max_bytes)
+    ctx._segments[key] = segments
+    return segments
 
 
 def _read_segments_tshark(
@@ -489,18 +501,32 @@ def reassemble(
         if len(buf) < end:
             buf.extend(bytes(end - len(buf)))
             filled.extend(bytes(end - len(filled)))
-        for i, byte in enumerate(data):
-            pos = offset + i
-            if filled[pos]:
-                overlaps += 1
-                continue  # first write wins: the original bytes survive
-            buf[pos] = byte
-            filled[pos] = 1
+        # Overlapping bytes are counted, never overwritten: the first
+        # transmission wins.  Only the unfilled runs are copied, and each run is
+        # written with a single slice assignment so the copy happens in C rather
+        # than one Python iteration per byte.  A segment is normally either
+        # entirely new or a pure retransmission, so this is one slice op.
+        existing = bytes(filled[offset:end])
+        overlaps += existing.count(1)
+        run = 0
+        span = len(existing)
+        while run < span:
+            if existing[run]:
+                run += 1
+                continue
+            stop = existing.find(1, run)
+            if stop == -1:
+                stop = span
+            buf[offset + run : offset + stop] = data[run:stop]
+            filled[offset + run : offset + stop] = b"\x01" * (stop - run)
+            run = stop
         if seg.retransmission:
             retransmissions += 1
         stats.last_seen = max(stats.last_seen, seg.ts)
 
-    real_bytes = sum(filled)
+    # Counting the unfilled marker is a C-level scan; ``sum(filled)`` would walk
+    # the buffer one Python integer at a time.
+    real_bytes = len(buf) - filled.count(0)
     holes = len(buf) - real_bytes
     stats.first_seq = base
     stats.next_seq = base + len(buf)
@@ -538,12 +564,20 @@ def reassemble_stream(
     emitted before the client's first request (an FTP greeting, say) would
     otherwise be mislabelled as the client direction.
 
+    The result is memoised on *ctx* per (stream, orientation, cap).  Callers
+    must treat the returned :class:`StreamData` as read-only; it is shared.
+
     Raises
     ------
     AnalysisError
         When the stream id is not present in the capture.
     """
     cap = max_bytes or ctx.limits.max_artifact_size
+    cache_key = (int(stream_id), client, server, int(cap))
+    cached = ctx._streams.get(cache_key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+
     segments = read_segments(ctx, stream_id, max_bytes=cap)
     if not segments:
         raise AnalysisError(
@@ -564,13 +598,15 @@ def reassemble_stream(
     c2s = reassemble(segments, stream_id=stream_id, max_bytes=cap, direction=client_key)
     s2c = reassemble(segments, stream_id=stream_id, max_bytes=cap, direction=server_key)
 
-    return StreamData(
+    data = StreamData(
         stream_id=stream_id,
         client_to_server=c2s.data,
         server_to_client=s2c.data,
         client=c2s.stats,
         server=s2c.stats,
     )
+    ctx._streams[cache_key] = data
+    return data
 
 
 def _empty_direction(key: tuple[str, int, str, int] | None, stream_id: int = 0) -> DirectionResult:

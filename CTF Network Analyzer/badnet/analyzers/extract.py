@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from badnet.integrations.system_tools import BUILTIN_MAGIC, MagicEntry
+from badnet.integrations.system_tools import CARVE_MAGIC, MagicEntry
 from badnet.models.artifact import Artifact, ExtractionMethod
 from badnet.utils.hashing import hash_bytes
 from badnet.utils.logging import get_logger
@@ -61,14 +61,52 @@ class _Match:
     entry: MagicEntry
 
 
+@dataclass(slots=True)
+class _Object:
+    """One object boundary decision: where it starts, ends and why."""
+
+    start: int
+    end: int
+    entry: MagicEntry
+    end_reason: str
+
+
+#: ZIP local file header - one of these exists *per file inside* an archive, so
+#: it marks the start of a member, not necessarily of a whole object.
+_ZIP_LOCAL = b"PK\x03\x04"
+#: ZIP end-of-central-directory record: the archive's own terminator.
+_ZIP_EOCD = b"PK\x05\x06"
+#: Minimum size of that record, before its variable-length comment.
+_ZIP_EOCD_SIZE = 22
+
+
+def _zip_archive_end(data: bytes, start: int) -> int | None:
+    """Offset just past the ZIP archive that begins at or after *start*.
+
+    Returns ``None`` when no end-of-central-directory record follows, in which
+    case the caller falls back to generic magic-boundary guessing.
+    """
+    pos = data.find(_ZIP_EOCD, start)
+    if pos == -1 or pos + _ZIP_EOCD_SIZE > len(data):
+        return None
+    comment_len = int.from_bytes(data[pos + 20 : pos + _ZIP_EOCD_SIZE], "little")
+    return min(len(data), pos + _ZIP_EOCD_SIZE + comment_len)
+
+
 def _signature_matches(data: bytes, magic: tuple[MagicEntry, ...]) -> list[_Match]:
-    """Find every magic-signature occurrence in *data*, earliest offset first.
+    """Find every carve-worthy magic-signature occurrence in *data*, earliest first.
+
+    Only signatures marked :attr:`MagicEntry.carve` are considered: the rest
+    identify a file that *starts* at offset 0 but are far too weak to anchor an
+    object at an arbitrary offset, and would carve prose into artifacts.
 
     When two signatures overlap at the same offset the longer one wins, so a
     ``PK\\x03\\x04`` zip does not also register as the shorter ``PK`` alias.
     """
     matches: list[_Match] = []
     for entry in magic:
+        if not entry.carve:
+            continue
         sig = entry.signature
         if not sig:
             continue
@@ -85,12 +123,43 @@ def _signature_matches(data: bytes, magic: tuple[MagicEntry, ...]) -> list[_Matc
     return deduped
 
 
+def _plan_objects(data: bytes, matches: list[_Match]) -> list[_Object]:
+    """Turn raw signature hits into object boundaries.
+
+    A ZIP is handled specially because it is a *container*: it holds one local
+    file header per member, so treating each header as a new object splits a
+    single archive into several fragments that no unzip tool will open.  When a
+    hit is a ZIP local header the object is extended to the archive's own
+    end-of-central-directory record, and the member headers inside that span are
+    absorbed rather than carved again.
+    """
+    planned: list[_Object] = []
+    index = 0
+    while index < len(matches):
+        match = matches[index]
+        following = matches[index + 1].offset if index + 1 < len(matches) else len(data)
+        end_reason = "next-magic" if index + 1 < len(matches) else "end-of-stream"
+
+        if match.entry.signature == _ZIP_LOCAL:
+            archive_end = _zip_archive_end(data, match.offset)
+            if archive_end is not None:
+                following = archive_end
+                end_reason = "zip-end-of-central-directory"
+                # Absorb every member header that belongs to this archive.
+                while index + 1 < len(matches) and matches[index + 1].offset < archive_end:
+                    index += 1
+
+        planned.append(_Object(match.offset, max(following, match.offset), match.entry, end_reason))
+        index += 1
+    return planned
+
+
 def carve(
     data: bytes,
     *,
     stream_id: int = 0,
     direction: str = "",
-    magic: tuple[MagicEntry, ...] = BUILTIN_MAGIC,
+    magic: tuple[MagicEntry, ...] = CARVE_MAGIC,
     max_object_bytes: int = 64 * 1024 * 1024,
     max_objects: int = 256,
     missing_bytes: int = 0,
@@ -117,10 +186,10 @@ def carve(
     if not data:
         return []
 
-    matches = _signature_matches(data, magic)
+    planned = _plan_objects(data, _signature_matches(data, magic))
     artifacts: list[Artifact] = []
 
-    for index, match in enumerate(matches):
+    for obj in planned:
         if len(artifacts) >= max_objects:
             log.info(
                 "stream %d %s: stopping carve at %d object(s) (max_objects)",
@@ -130,10 +199,7 @@ def carve(
             )
             break
 
-        next_offset = matches[index + 1].offset if index + 1 < len(matches) else len(data)
-        end_reason = "next-magic" if index + 1 < len(matches) else "end-of-stream"
-
-        size = next_offset - match.offset
+        size = obj.end - obj.start
         if size <= 0:
             continue
 
@@ -142,9 +208,9 @@ def carve(
             size = max_object_bytes
 
         notes = [
-            f"carved by magic signature {match.entry.signature!r} "
-            f"({match.entry.label}) at offset {match.offset}",
-            f"boundary decided by {end_reason}; carving is a guess, not a parse",
+            f"carved by magic signature {obj.entry.signature!r} "
+            f"({obj.entry.label}) at offset {obj.start}",
+            f"boundary decided by {obj.end_reason}; carving is a guess, not a parse",
         ]
         if missing_bytes:
             notes.append(
@@ -157,14 +223,14 @@ def carve(
         artifacts.append(
             Artifact(
                 name="",  # filled in by store()
-                detected_type=match.entry.label,
-                mime=match.entry.mime,
+                detected_type=obj.entry.label,
+                mime=obj.entry.mime,
                 size=size,
                 method=ExtractionMethod.MAGIC_CARVE,
                 stream_id=stream_id,
                 protocol="tcp",
                 source=f"tcp-stream-{stream_id}" if stream_id else "tcp-stream",
-                offset=match.offset,
+                offset=obj.start,
                 truncated=truncated,
                 notes=notes,
             )

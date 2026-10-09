@@ -186,13 +186,15 @@ def _dump(
         }
 
         if carve:
+            # ``gaps`` is a boolean flag; ``missing_bytes`` is the byte count the
+            # carver's note reports, so it has to be the latter.
             missing = data.client if name == "client_to_server" else data.server
             artifacts = extract.carve(
                 blob,
                 stream_id=stream_id,
                 direction=name,
                 max_object_bytes=ctx.config.limits.max_artifact_size,
-                missing_bytes=missing.gaps,
+                missing_bytes=missing.missing_bytes,
             )
             stored = extract.store(
                 artifacts,

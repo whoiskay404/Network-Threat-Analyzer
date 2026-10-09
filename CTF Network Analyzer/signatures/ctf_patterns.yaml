@@ -227,7 +227,7 @@ patterns:
 
   - id: backup_file
     title: "Interesting endpoint (backup / dump file)"
-    regex: '(?i)\.(?:bak|old|orig|save|swp|sql|sqlite|db|dump|tar\.gz|tgz|7z|rar|zip)(?:\?|$|["'' ])'
+    regex: '(?i)\.(?:bak|old|orig|save|swp|sql|sqlite|db|dump|tar\.gz|tgz|7z|rar|zip)(?=\?|$|["'' ])'
     severity: medium
     confidence: medium
     category: endpoint

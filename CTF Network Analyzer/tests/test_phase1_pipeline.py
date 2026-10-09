@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from badnet import TOOL_TAGLINE
 from badnet.analyzers.pipeline import PipelineContext
 from badnet.cli import app
 
@@ -276,8 +277,10 @@ def test_auto_followups_only_suggest_real_commands_and_files(
         if candidate.startswith(("output", str(out_dir))):
             assert Path(candidate).exists(), f"auto suggests missing file: {candidate}"
 
-    # Nothing may point at the unimplemented report.
-    assert "report.html" not in out
+    # The report is implemented now: auto must point at one it actually wrote.
+    assert "report.html" in out
+    assert (out_dir / "fu" / "report.html").is_file()
+    assert (out_dir / "fu" / "report.txt").is_file()
 
 
 def test_auto_writes_same_case_layout_as_analyze(committed_sample: Path, tmp_path: Path) -> None:
@@ -313,7 +316,43 @@ def test_auto_writes_same_case_layout_as_analyze(committed_sample: Path, tmp_pat
 
     assert layout(analyze_dir) == layout(auto_dir)
     assert "summary.txt" in layout(auto_dir)
+    assert "report.html" in layout(auto_dir)
+    assert "report.txt" in layout(auto_dir)
+    assert "report.json" in layout(auto_dir)
     assert "streams/streams.ndjson" in layout(auto_dir)
+
+
+def test_analyze_writes_readable_html_and_txt_reports(
+    committed_sample: Path, tmp_path: Path
+) -> None:
+    """Every analyze run must leave a report to read and a report to grep."""
+    result = runner.invoke(
+        app,
+        [
+            "analyze",
+            str(committed_sample),
+            "--case",
+            "rep",
+            "--output-dir",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    case_dir = Path(payload["case_dir"])
+    assert payload["report"].endswith("report.html")
+    assert payload["report_text"].endswith("report.txt")
+
+    html = (case_dir / "report.html").read_text(encoding="utf-8")
+    assert html.startswith("<!DOCTYPE html>")
+    assert "<script" not in html.lower()
+
+    text = (case_dir / "report.txt").read_text(encoding="utf-8")
+    assert text.startswith("=" * 80)
+    assert "=== FINDINGS ===" in text
+    assert any(ln.startswith("HOST ") for ln in text.splitlines())
+    assert any(ln.startswith("FINDING ") for ln in text.splitlines())
 
 
 def test_json_mode_writes_the_same_case_layout(committed_sample: Path, tmp_path: Path) -> None:
@@ -439,15 +478,18 @@ def test_info_default_limit_honours_config(committed_sample: Path, tmp_path: Pat
 
 def test_include_banner_false_suppresses_banner(committed_sample: Path, tmp_path: Path) -> None:
     """`output.include_banner` is user-facing config; it must not be a no-op."""
+    # Assert on the tagline, not the tool name: the repository may itself live in
+    # a directory called BADNET, and the capture path is echoed into the output,
+    # so a bare "BADNET" substring test is satisfied by the path alone.
     default = runner.invoke(app, ["info", str(committed_sample), "--no-color"])
     assert default.exit_code == 0, default.stdout
-    assert "BADNET" in default.stdout
+    assert TOOL_TAGLINE in default.stdout
 
     cfg = tmp_path / "cfg.yaml"
     cfg.write_text("output:\n  include_banner: false\n", encoding="utf-8")
     quiet = runner.invoke(app, ["info", str(committed_sample), "--config", str(cfg), "--no-color"])
     assert quiet.exit_code == 0, quiet.stdout
-    assert "BADNET" not in quiet.stdout
+    assert TOOL_TAGLINE not in quiet.stdout
     # The rest of the output must still be there.
     assert "Capture" in quiet.stdout
 

@@ -11,39 +11,24 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rich.text import Text
+
 from badnet.analyzers.orchestrator import run_case
 from badnet.models.finding import Finding
 from badnet.reporting import terminal as term
+from badnet.reporting.digest import category_rank, host_inventory
 from badnet.utils.filesystem import human_size
 
 if TYPE_CHECKING:  # pragma: no cover
     from badnet.cli import RunContext
 
-#: Ranked CTF categories: earlier = more valuable to an investigator.
-CTF_ORDER = (
-    "flag",
-    "credential",
-    "secret",
-    "encoding",
-    "artifact",
-    "endpoint",
-    "dns",
-    "http",
-    "tls",
-    "port",
-    "anomaly",
-    "metadata",
-    "data",
-)
-
 
 def rank(findings: list[Finding]) -> list[Finding]:
     """Order findings by CTF value, then severity, then confidence."""
-    order = {name: i for i, name in enumerate(CTF_ORDER)}
     return sorted(
         findings,
         key=lambda f: (
-            order.get(str(f.category), 99),
+            category_rank(f.category),
             -f.severity.rank,
             -f.confidence.rank,
             str(f.title),
@@ -70,17 +55,21 @@ def run(ctx: RunContext, capture: Path, *, ctf: bool = True) -> object:
     summary = _narrative(ctx, result)
 
     # `auto` is a superset of `analyze`, so the case layout must match: write the
-    # same summary.txt in every output mode, otherwise the follow-ups below would
-    # point at a file that was never created.
+    # same summary.txt and the same readable reports in every output mode,
+    # otherwise the follow-ups below would point at files that were never created.
     from badnet.commands.analyze import write_summary
+    from badnet.commands.report import write_reports
 
     write_summary(ctx, result)
+    report_paths = write_reports(ctx, result)
 
     if ctx.g.wants_json:
         ctx.emit_json(
             {
                 "case_dir": str(result.case_dir),
                 "summary": summary,
+                "report": str(report_paths[0]),
+                "report_text": str(report_paths[1]),
                 "findings": [f.to_dict() for f in findings],
                 "counts": {
                     "connections": len(result.connections),
@@ -97,6 +86,7 @@ def run(ctx: RunContext, capture: Path, *, ctf: bool = True) -> object:
     console = ctx.console()
     ctx.banner(result.case.case.name)
     _print_summary(console, ctx, result, summary)
+    _print_hosts(console, result)
     _print_findings(console, ctx, findings)
     _print_followups(console, ctx, result, findings)
     return result
@@ -143,6 +133,40 @@ def _print_summary(console, ctx: RunContext, result, summary: dict) -> None:
         console.print(f"  [yellow]degraded:[/yellow] {note}")
     for warning in result.ctx.warnings:
         console.print(f"  [yellow]![/yellow] {warning}")
+
+
+def _print_hosts(console, result) -> None:
+    """Who was on the wire and what they did, busiest first."""
+    hosts = host_inventory([c.to_dict() for c in result.connections])
+    if not hosts:
+        return
+    term.section(console, "Hosts on the wire", subtitle="(most active first)")
+    from rich.table import Table
+
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("ip address", style="cyan", no_wrap=True)
+    table.add_column("scope", no_wrap=True)
+    table.add_column("role", no_wrap=True)
+    table.add_column("packets", justify="right", no_wrap=True)
+    table.add_column("bytes", justify="right", no_wrap=True)
+    table.add_column("services", overflow="fold", max_width=36)
+
+    shown = hosts[:10]
+    for h in shown:
+        table.add_row(
+            h["ip"],
+            h["scope"],
+            h["role"],
+            str(h["packets"]),
+            human_size(h["bytes"]),
+            ", ".join(h["services"]) or "-",
+        )
+    console.print(table)
+    if len(hosts) > len(shown):
+        console.print(
+            f"  [dim]{len(hosts) - len(shown)} more host(s); "
+            "full inventory in report.html / report.txt[/dim]"
+        )
 
 
 def _print_findings(console, ctx: RunContext, findings: list[Finding]) -> None:
@@ -273,7 +297,11 @@ def _print_followups(console, ctx: RunContext, result, findings: list[Finding]) 
 
     report = case_dir / "report.html"
     if report.is_file():
-        lines.append(f"less {report}   # full offline report")
+        lines.append(f"less {report}   # full offline report (open in a browser)")
+    report_text = case_dir / "report.txt"
+    if report_text.is_file():
+        lines.append(f"grep '^FINDING' {report_text}   # one line per finding")
+        lines.append(f"grep '^QUERY' {report_text}   # search terms seen on the wire")
     summary_file = case_dir / "summary.txt"
     if summary_file.is_file():
         lines.append(f"less {summary_file}   # case summary")
@@ -283,9 +311,12 @@ def _print_followups(console, ctx: RunContext, result, findings: list[Finding]) 
     if not lines:
         console.print("  [dim]no follow-ups available for this capture[/dim]")
         return
+    # ``soft_wrap`` keeps each suggestion on exactly one line.  These are meant to
+    # be copied and pasted, and Rich's normal word wrapping would break a long
+    # path across lines, producing a command that fails when it is actually run.
     for line in lines:
-        console.print(f"  [dim]$[/dim] {line}")
+        console.print(Text(f"  $ {line}"), style="dim", soft_wrap=True)
     missing = sorted({"stream", "search"} - available)
     if missing:
         quoted = " and ".join(f"badnet {name}" for name in missing)
-        console.print(f"  [dim]note: {quoted} not implemented yet[/dim]")
+        console.print(Text(f"  note: {quoted} not implemented yet"), style="dim", soft_wrap=True)

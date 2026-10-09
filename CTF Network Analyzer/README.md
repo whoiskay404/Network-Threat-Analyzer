@@ -137,6 +137,7 @@ elapsed      3.6s
 
 --------------------------------- Case output ---------------------------------
   output/capture-516a10a3
+  read   : report.html   grep: report.txt   summary: summary.txt   metadata: metadata.json   data: *.ndjson
 ```
 
 Then read the interesting parts:
@@ -144,6 +145,10 @@ Then read the interesting parts:
 ```console
 $ cd output/capture-516a10a3
 
+$ less report.html             # the full report: hosts, HTTP, findings, files
+$ grep '^FINDING' report.txt   # one line per finding
+$ grep '^HOST' report.txt      # every IP and what it did
+$ grep '^QUERY' report.txt     # search terms seen on the wire
 $ cat summary.txt              # the same numbers as plain text
 $ head -2 connections.ndjson   # who talked to whom
 $ head -2 streams/streams.ndjson  # TCP conversations
@@ -216,17 +221,30 @@ left by a lost packet shifts later offsets. `--literal` (`-F`) skips the regex
 engine entirely and is the safe choice for hostile input; patterns with nested
 quantifiers are refused before they run.
 
-### Offline HTML report
+### Offline reports
+
+Every `analyze`, `auto` and `report` run writes three readable artefacts at the
+root of the case directory:
+
+| File | Read it with | What it answers |
+| --- | --- | --- |
+| `report.html` | a browser or `less` | the full picture: hosts, protocols, HTTP, search queries, findings, streams, files |
+| `report.txt` | `grep` | the same content as keyword records — `HOST`, `HTTP`, `QUERY`, `FINDING`, `STREAM`, `FILE` |
+| `report.json` | scripts | the structured report for tooling |
 
 ```console
-$ badnet report capture.pcap                  # analyse, then write report.html
+$ badnet report capture.pcap                  # analyse, then write the reports
 $ badnet report output/capture-516a10a3       # rebuild from an existing case
+
+$ grep '^FINDING' output/capture-516a10a3/report.txt   # every finding, one line each
+$ grep -A2 '=== HOSTS ===' output/capture-516a10a3/report.txt
 ```
 
-Writes `report.html` — fully self-contained, loading no scripts, styles or images
-from the network — plus `report.json` at the root of the case. Every value taken
-from the capture is HTML-escaped, so a capture containing `<script>` renders as
-text, never as markup.
+`report.html` is fully self-contained — no scripts, styles or images load from
+the network — and every value taken from the capture is HTML-escaped, so a
+capture containing `<script>` renders as text, never as markup. `report.txt`
+carries no markup at all: values with spaces are quoted so each record stays on
+one greppable line.
 
 ### Common flags
 
